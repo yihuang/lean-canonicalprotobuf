@@ -160,7 +160,6 @@ def parsePiece (ty : FieldTy) (wt : Nat) (b : Bytes) : Option (Piece × Bytes) :
             match parseLen b with
             | some (chunk, r') => some (.body s chunk, r')
             | none => none
-        | _ => none
   else none
 
 theorem map_inv {α β : Type} {f : α → β} {o : Option α} {y : β}
@@ -236,7 +235,6 @@ theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : Bytes} {p : Piece} {r :
                 obtain ⟨⟨_, rfl⟩, rfl⟩ := h
                 exact (parseLen_len hq).2
           · simp at h
-      | _ => simp [parsePiece] at h
 
 /-- The chunk of a `.body` piece is a prefix of the buffer. -/
 theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : Bytes} {sch : Schema}
@@ -292,7 +290,6 @@ theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : Bytes} {sch : Schema}
               simp only [Prod.mk.injEq] at hpe
               simp at hpe
           · simp at h
-      | _ => simp [parsePiece] at h
   | scalar _ => simp [parsePiece] at h
   | optional _ => simp [parsePiece] at h
 
@@ -322,7 +319,7 @@ def assemble : FieldTy → Msg → Option Val
 set_option linter.unusedVariables false in
 /-- Decode a complete message body.  The matches are named because
 `decreasing_by` needs their equations; they are not used in the body. -/
-def decodeBody (s : Schema) (last : Nat) : Bytes → Option Msg
+def decodeBodyRaw (s : Schema) (last : Nat) : Bytes → Option Msg
   | [] => some []
   | x :: xs =>
       match hvar : varintDecode (x :: xs) with
@@ -337,13 +334,13 @@ def decodeBody (s : Schema) (last : Nat) : Bytes → Option Msg
                 match hpiece : parsePiece ty (key % 8) b1 with
                 | none => none
                 | some pr =>
-                    (match decodeBody s (key / 8) pr.2 with
+                    (match decodeBodyRaw s (key / 8) pr.2 with
                      | none => none
                      | some rest =>
                          match hpc : pr.1 with
                          | .full v => some ((key / 8, v) :: rest)
                          | .body sch chunk =>
-                             match decodeBody sch 0 chunk with
+                             match decodeBodyRaw sch 0 chunk with
                              | none => none
                              | some sub =>
                                  match assemble ty sub with
@@ -357,10 +354,18 @@ decreasing_by
     | (have hp := parsePiece_snd_lt hpiece; omega)
     | (have hp := parsePiece_chunk_le hpiece hpc; omega)
 
-/-- Strict decoding: parse, then reject non-canonical values. -/
-def decodeBodyCanon (s : Schema) (b : Bytes) : Option Msg :=
-  match decodeBody s 0 b with
+/-- Strict decoding over a raw schema: parse, then reject non-canonical values. -/
+def decodeBodyCanonRaw (s : Schema) (b : Bytes) : Option Msg :=
+  match decodeBodyRaw s 0 b with
   | none => none
-  | some m => if canonMsg s m then some m else none
+  | some m => if canonMsgRaw s m then some m else none
+
+/-- Strict decoding at a message boundary against a canonical schema. -/
+def decodeBodyCanon (s : CanonicalSchema) (b : Bytes) : Option Msg :=
+  decodeBodyCanonRaw s.fields b
+
+/-- Decode a complete message body against a canonical schema. -/
+def decodeBody (s : CanonicalSchema) (last : Nat) (b : Bytes) : Option Msg :=
+  decodeBodyRaw s.fields last b
 
 end CanonicalProto

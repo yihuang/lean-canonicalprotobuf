@@ -151,13 +151,22 @@ deriving Repr
 
 abbrev Msg := List (Nat × Val)
 
+mutual
 /-- A field type.  A nested message type carries its own schema. -/
 inductive FieldTy where
   | scalar (st : ScalarTy)
   | message (s : List (Nat × FieldTy))
-  | repeated (t : FieldTy)
+  | repeated (t : ElemTy)
   | optional (st : ScalarTy)
 deriving Repr
+
+/-- Element type of a repeated field.  Only scalars and messages can be
+repeated, so an ill-formed repetition cannot be represented at all. -/
+inductive ElemTy where
+  | scalar (st : ScalarTy)
+  | message (s : List (Nat × FieldTy))
+deriving Repr
+end
 
 abbrev Schema := List (Nat × FieldTy)
 
@@ -177,17 +186,12 @@ def FieldTy.expectedWire : FieldTy → WireType
 /-- Repeated fields whose elements use one occurrence each (strings, bytes,
 messages) occupy several adjacent entries with the same field number.
 Packed repeated fields have a single entry and are therefore not `isMulti`. -/
-def FieldTy.isMulti : FieldTy → Bool
-  | .repeated t =>
-      match t with
-      | .scalar st => !st.packable
-      | _ => true
-  | _ => false
-
-/-- Element types allowed in a repeated field. -/
-def FieldTy.repOk : FieldTy → Bool
-  | .scalar _ => true
+def ElemTy.isMulti : ElemTy → Bool
+  | .scalar st => !st.packable
   | .message _ => true
+
+def FieldTy.isMulti : FieldTy → Bool
+  | .repeated t => t.isMulti
   | _ => false
 
 /-! ### Well-formedness -/
@@ -204,8 +208,48 @@ def FieldTy.wf : FieldTy → Bool
   | .scalar _ => true
   | .optional _ => true
   | .message s => Schema.wf s
-  | .repeated t => FieldTy.wf t && t.repOk
+  | .repeated t => ElemTy.wf t
+def ElemTy.wf : ElemTy → Bool
+  | .scalar _ => true
+  | .message s => Schema.wf s
 end
+
+/-- A schema together with a proof of `Schema.wf`.  The canonical-schema
+constraint lives in the type: callers that take a `CanonicalSchema` need not
+carry or re-check well-formedness side conditions. -/
+structure CanonicalSchema where
+  fields : Schema
+  wf : Schema.wf fields = true
+
+instance : Coe CanonicalSchema Schema := ⟨CanonicalSchema.fields⟩
+
+/-- The empty schema is canonical. -/
+def CanonicalSchema.empty : CanonicalSchema := ⟨[], rfl⟩
+
+/-- Forget the well-formedness proof. -/
+def CanonicalSchema.toSchema (s : CanonicalSchema) : Schema := s.fields
+
+/-- A field found in a well-formed schema has a positive field number. -/
+theorem findField_pos_of_wf : ∀ (s : Schema), Schema.wf s = true →
+    ∀ (num : Nat) (ty : FieldTy), findField s num = some ty → 1 ≤ num := by
+  intro s
+  induction s with
+  | nil =>
+      intro _ num ty h
+      simp [findField] at h
+  | cons p rest ih =>
+      obtain ⟨m, t⟩ := p
+      intro hw num ty h
+      have hw' := hw
+      simp only [Schema.wf, Bool.and_eq_true, decide_eq_true_eq] at hw'
+      obtain ⟨⟨⟨⟨hm, _⟩, _⟩, _⟩, hrest⟩ := hw'
+      by_cases hmn : (m == num) = true
+      · have hmeq : m = num := beq_iff_eq.mp hmn
+        rw [← hmeq]
+        exact hm
+      · have hfind : findField rest num = some ty := by
+          simpa [findField, List.find?, hmn] using h
+        exact ih hrest num ty hfind
 
 mutual
 /-- Structural equality on values (hand-written because the types are nested). -/
@@ -278,20 +322,23 @@ def fieldsOk (s : Schema) : Msg → Bool
 def canonField : FieldTy → Val → Bool
   | .scalar st, .scalar sv => sv.ok st && !sv.isDefault
   | .optional st, .scalar sv => sv.ok st
-  | .message s, .message m => canonMsg s m
+  | .message s, .message m => canonMsgRaw s m
   | .repeated t, v => canonRep t v
   | _, _ => false
 /-- Canonical value of a repeated field: a nonempty packed run for packable
 numeric scalars, one element otherwise. -/
-def canonRep : FieldTy → Val → Bool
+def canonRep : ElemTy → Val → Bool
   | .scalar st, .repeated vs => st.packable && !vs.isEmpty && vs.all (fun sv => sv.ok st)
   | .scalar st, .scalar sv => !st.packable && sv.ok st
-  | .message s, .message m => canonMsg s m
+  | .message s, .message m => canonMsgRaw s m
   | _, _ => false
-/-- A canonical message. -/
-def canonMsg (s : Schema) : Msg → Bool
+/-- A canonical message, for the raw schema representation. -/
+def canonMsgRaw (s : Schema) : Msg → Bool
   | m => numsOk m && sortedOk s m && fieldsOk s m
 end
+
+/-- A canonical message of a canonical schema. -/
+def canonMsg (s : CanonicalSchema) : Msg → Bool := canonMsgRaw s.fields
 
 /-- Ordering invariant used by the decoder: each entry's field number is
 strictly greater than `last`, or equal to it when the field is a repeated

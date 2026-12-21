@@ -4,7 +4,7 @@
   Lets a schema be written directly in proto3 source syntax inside a Lean term:
 
   ```lean
-  def personSchema : Schema := schema% "
+  def personSchema : CanonicalSchema := schema% "
   message Person {
     string name = 1;
     int32  id   = 2;
@@ -18,11 +18,11 @@
   `schema% Person "..."`.
 
   A field type that is not declared in the source is resolved as a Lean
-  identifier of type `Schema`, so existing schemas can be reused as nested
-  message types:
+  identifier of type `CanonicalSchema`, so existing schemas can be reused as
+  nested message types:
 
   ```lean
-  def peopleSchema : Schema := schema% "
+  def peopleSchema : CanonicalSchema := schema% "
   message People {
     repeated personSchema people = 1;
   }
@@ -60,8 +60,10 @@ private def fieldTyTypeExpr : Expr := mkConst ``FieldTy
 private def pairTypeExpr : Expr :=
   mkApp2 (mkConst ``Prod [0, 0]) natTypeExpr fieldTyTypeExpr
 
-private def schemaTypeExpr : Expr :=
-  mkApp (mkConst ``List [0]) pairTypeExpr
+private def canonicalSchemaTypeExpr : Expr := mkConst ``CanonicalSchema
+
+private def schemaFieldsExpr (e : Expr) : Expr :=
+  mkApp (mkConst ``CanonicalSchema.fields) e
 
 private def nameFromParts (parts : List String) : Name :=
   parts.foldl (fun acc s => Name.mkStr acc s) Name.anonymous
@@ -69,16 +71,16 @@ private def nameFromParts (parts : List String) : Name :=
 private def elabExternalSchema (parts : List String) : TermElabM Expr := do
   let ident := mkIdent (nameFromParts parts)
   match ← Lean.Elab.Term.commitIfNoErrors? <|
-      Lean.Elab.Term.elabTermEnsuringType ident.raw (some schemaTypeExpr) with
+      Lean.Elab.Term.elabTermEnsuringType ident.raw (some canonicalSchemaTypeExpr) with
   | some e => pure e
   | none =>
-      throwError s!"schema%: unknown type '{String.intercalate "." parts}' (not declared in the schema source and not a Lean `Schema`)"
+      throwError s!"schema%: unknown type '{String.intercalate "." parts}' (not declared in the schema source and not a Lean `CanonicalSchema`)"
 
 mutual
-private partial def schemaExprToExpr : SchemaExpr → TermElabM Expr
+private partial def schemaExprToRawExpr : SchemaExpr → TermElabM Expr
   | [] => pure (mkApp (mkConst ``List.nil [0]) pairTypeExpr)
   | (n, ty) :: rest => do
-      let tail ← schemaExprToExpr rest
+      let tail ← schemaExprToRawExpr rest
       let headTy ← schemaTyToExpr ty
       let pair := mkApp4 (mkConst ``Prod.mk [0, 0]) natTypeExpr fieldTyTypeExpr
         (mkNatLit n) headTy
@@ -87,16 +89,43 @@ private partial def schemaExprToExpr : SchemaExpr → TermElabM Expr
 private partial def schemaTyToExpr : SchemaTy → TermElabM Expr
   | .scalar st => pure (mkApp (mkConst ``FieldTy.scalar) (scalarTyToExpr st))
   | .message fields => do
-      let s ← schemaExprToExpr fields
+      let s ← schemaExprToRawExpr fields
       pure (mkApp (mkConst ``FieldTy.message) s)
   | .repeated t => do
-      let e ← schemaTyToExpr t
+      let e ← elemTyToExpr t
       pure (mkApp (mkConst ``FieldTy.repeated) e)
   | .optional st => pure (mkApp (mkConst ``FieldTy.optional) (scalarTyToExpr st))
   | .external parts => do
       let s ← elabExternalSchema parts
-      pure (mkApp (mkConst ``FieldTy.message) s)
+      pure (mkApp (mkConst ``FieldTy.message) (schemaFieldsExpr s))
+
+private partial def elemTyToExpr : SchemaTy → TermElabM Expr
+  | .scalar st => pure (mkApp (mkConst ``ElemTy.scalar) (scalarTyToExpr st))
+  | .message fields => do
+      let s ← schemaExprToRawExpr fields
+      pure (mkApp (mkConst ``ElemTy.message) s)
+  | .repeated _ =>
+      throwError "schema%: repeated fields cannot have repeated elements"
+  | .optional _ =>
+      throwError "schema%: optional fields cannot be repeated elements"
+  | .external parts => do
+      let s ← elabExternalSchema parts
+      pure (mkApp (mkConst ``ElemTy.message) (schemaFieldsExpr s))
 end
+
+/-- Elaborate a schema expression into a `CanonicalSchema` by proving
+`Schema.wf` with `simp`; nested and external schemas supply their own
+well-formedness proofs via `CanonicalSchema.wf`. -/
+private def schemaExprToExpr (expr : SchemaExpr) : TermElabM Expr := do
+  let fields ← schemaExprToRawExpr expr
+  let wfType := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool)
+    (mkApp (mkConst ``Schema.wf) fields) (mkConst ``Bool.true)
+  let proof ← Lean.Elab.Term.commitIfNoErrors? <|
+      Lean.Elab.Term.elabTermEnsuringType
+        (← `(by simp [Schema.wf, FieldTy.wf, ElemTy.wf, CanonicalSchema.wf])) (some wfType)
+  match proof with
+  | some p => pure (mkApp2 (mkConst ``CanonicalSchema.mk) fields p)
+  | none => throwError "schema%: schema is not well formed"
 
 /-- `schema% "..."` parses a single-message schema source. -/
 elab "schema% " s:str : term => do

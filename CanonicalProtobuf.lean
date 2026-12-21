@@ -1,5 +1,6 @@
 import CanonicalProtobuf.Proofs
 import CanonicalProtobuf.Bijection
 import CanonicalProtobuf.SchemaSource
+import CanonicalProtobuf.Build
 import CanonicalProtobuf.SchemaMacro
 import CanonicalProtobuf.Examples

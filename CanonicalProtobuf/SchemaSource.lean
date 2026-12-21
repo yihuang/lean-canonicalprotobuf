@@ -30,7 +30,11 @@
 
   A type name that is not declared in the source is kept as a `.external`
   reference in `SchemaExpr`; the `schema%` notation resolves it as a Lean
-  identifier of type `Schema`, while `parseSchema`/`parseMessage` reject it.
+  identifier of type `CanonicalSchema`, while `parseSchema`/`parseMessage`
+  reject it.  Both the pure parsers and the `schema%` notation return a
+  `CanonicalSchema`, a schema bundled with its `Schema.wf` proof, so callers
+  receive the well-formedness constraint at the type level instead of
+  re-checking it.
 
   Deliberately unsupported, matching the model: maps, `oneof`, groups,
   extensions, imports, `required`, and recursive message types (a `Schema` is a
@@ -438,7 +442,8 @@ private def sortFields : List FieldAst → List FieldAst
 
 Types declared in the source are inlined as `.message`; a type name that is
 not declared in the source stays `.external` and can be resolved by the caller
-(the `schema%` notation resolves it as a Lean identifier of type `Schema`). -/
+(the `schema%` notation resolves it as a Lean identifier of type
+`CanonicalSchema`). -/
 inductive SchemaTy where
   | scalar (st : ScalarTy)
   | message (fields : List (Nat × SchemaTy))
@@ -563,9 +568,19 @@ private partial def exprToFieldTy : SchemaTy → Except String FieldTy
       let s ← exprToSchema fields
       .ok (.message s)
   | .repeated t => do
-      let t' ← exprToFieldTy t
+      let t' ← exprToElemTy t
       .ok (.repeated t')
   | .optional st => .ok (.optional st)
+  | .external parts =>
+      .error s!"unknown type '{String.intercalate "." parts}' (not declared in the schema source)"
+
+private partial def exprToElemTy : SchemaTy → Except String ElemTy
+  | .scalar st => .ok (.scalar st)
+  | .message fields => do
+      let s ← exprToSchema fields
+      .ok (.message s)
+  | .repeated _ => .error "nested repeated fields are not supported"
+  | .optional _ => .error "optional fields cannot be elements of a repeated field"
   | .external parts =>
       .error s!"unknown type '{String.intercalate "." parts}' (not declared in the schema source)"
 
@@ -581,21 +596,21 @@ end
 root schema.  Message and enum declarations may contain nested declarations and
 may reference types declared later in the file.  The source must be
 self-contained: use `schema% Name "..."` to reference Lean `Schema` values. -/
-def parseMessage (src : String) (name : String) : Except String Schema := do
+def parseMessage (src : String) (name : String) : Except String CanonicalSchema := do
   let decls ← parseDecls src
   let expr ← resolveRootMessage decls name
   let sch ← exprToSchema expr
-  if Schema.wf sch then .ok sch
+  if h : Schema.wf sch = true then .ok ⟨sch, h⟩
   else .error s!"message '{name}' does not form a well-formed schema"
 
 /-- Parse a proto3 schema source that declares exactly one top-level message,
 and return its schema.  The source must be self-contained. -/
-def parseSchema (src : String) : Except String Schema := do
+def parseSchema (src : String) : Except String CanonicalSchema := do
   let decls ← parseDecls src
   let name ← singleMessageName decls
   let expr ← resolveRootMessage decls name
   let sch ← exprToSchema expr
-  if Schema.wf sch then .ok sch
+  if h : Schema.wf sch = true then .ok ⟨sch, h⟩
   else .error s!"message '{name}' does not form a well-formed schema"
 
 /-! ### Structural equality on schemas (for tests and tooling) -/
@@ -604,8 +619,13 @@ mutual
 def FieldTy.beq : FieldTy → FieldTy → Bool
   | .scalar a, .scalar b => a == b
   | .message a, .message b => schemaBeq a b
-  | .repeated a, .repeated b => FieldTy.beq a b
+  | .repeated a, .repeated b => ElemTy.beq a b
   | .optional a, .optional b => a == b
+  | _, _ => false
+
+def ElemTy.beq : ElemTy → ElemTy → Bool
+  | .scalar a, .scalar b => a == b
+  | .message a, .message b => schemaBeq a b
   | _, _ => false
 
 def schemaBeq : Schema → Schema → Bool
@@ -616,5 +636,51 @@ def schemaBeq : Schema → Schema → Bool
 end
 
 instance : BEq FieldTy := ⟨FieldTy.beq⟩
+
+/-! ### Soundness of the structural equality -/
+
+mutual
+theorem FieldTy.beq_eq : ∀ (a b : FieldTy), FieldTy.beq a b = true → a = b
+  | .scalar x, .scalar y, h => by
+    simp only [FieldTy.beq, beq_iff_eq] at h; rw [h]
+  | .message xs, .message ys, h => by
+    simp only [FieldTy.beq] at h
+    rw [schemaBeq_eq xs ys h]
+  | .repeated x, .repeated y, h => by
+    simp only [FieldTy.beq] at h
+    rw [ElemTy.beq_eq x y h]
+  | .optional x, .optional y, h => by
+    simp only [FieldTy.beq, beq_iff_eq] at h; rw [h]
+  | .scalar _, .message _, h => by simp [FieldTy.beq] at h
+  | .scalar _, .repeated _, h => by simp [FieldTy.beq] at h
+  | .scalar _, .optional _, h => by simp [FieldTy.beq] at h
+  | .message _, .scalar _, h => by simp [FieldTy.beq] at h
+  | .message _, .repeated _, h => by simp [FieldTy.beq] at h
+  | .message _, .optional _, h => by simp [FieldTy.beq] at h
+  | .repeated _, .scalar _, h => by simp [FieldTy.beq] at h
+  | .repeated _, .message _, h => by simp [FieldTy.beq] at h
+  | .repeated _, .optional _, h => by simp [FieldTy.beq] at h
+  | .optional _, .scalar _, h => by simp [FieldTy.beq] at h
+  | .optional _, .message _, h => by simp [FieldTy.beq] at h
+  | .optional _, .repeated _, h => by simp [FieldTy.beq] at h
+
+theorem ElemTy.beq_eq : ∀ (a b : ElemTy), ElemTy.beq a b = true → a = b
+  | .scalar x, .scalar y, h => by
+    simp only [ElemTy.beq, beq_iff_eq] at h; rw [h]
+  | .message xs, .message ys, h => by
+    simp only [ElemTy.beq] at h
+    rw [schemaBeq_eq xs ys h]
+  | .scalar _, .message _, h => by simp [ElemTy.beq] at h
+  | .message _, .scalar _, h => by simp [ElemTy.beq] at h
+
+theorem schemaBeq_eq : ∀ (a b : Schema), schemaBeq a b = true → a = b
+  | [], [], _ => rfl
+  | (n1, t1) :: r1, (n2, t2) :: r2, h => by
+    simp only [schemaBeq, Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨hn, ht⟩, hr⟩ := h
+    rw [hn, FieldTy.beq_eq t1 t2 ht, schemaBeq_eq r1 r2 hr]
+  | [], _ :: _, h => by simp [schemaBeq] at h
+  | _ :: _, [], h => by simp [schemaBeq] at h
+end
 
 end CanonicalProto

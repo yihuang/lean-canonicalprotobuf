@@ -32,19 +32,19 @@ def packConcat (st : ScalarTy) : List SVal → Bytes
   | v :: vs => packedOf st v ++ packConcat st vs
 
 mutual
-/-- Encode a canonical message against its schema. -/
-def encodeMsg (s : Schema) : Msg → Bytes
+/-- Encode a canonical message against the raw schema representation. -/
+def encodeMsgRaw (s : Schema) : Msg → Bytes
   | [] => []
   | (num, v) :: rest =>
       (match findField s num with
        | some ty => encodeField num ty v
-       | none => []) ++ encodeMsg s rest
+       | none => []) ++ encodeMsgRaw s rest
 /-- Encode one field occurrence. -/
 def encodeField (num : Nat) : (ty : FieldTy) → Val → Bytes
   | .scalar st, .scalar sv => keyBytes num st.wire ++ payloadOf st sv
   | .optional st, .scalar sv => keyBytes num st.wire ++ payloadOf st sv
   | .message s, .message m =>
-      keyBytes num .len ++ varintEncode (encodeMsg s m).length ++ encodeMsg s m
+      keyBytes num .len ++ varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
   | .repeated (.scalar st), .repeated vs =>
       if st.packable then
         keyBytes num .len ++ varintEncode (packConcat st vs).length ++ packConcat st vs
@@ -52,11 +52,14 @@ def encodeField (num : Nat) : (ty : FieldTy) → Val → Bytes
   | .repeated t, v => keyBytes num .len ++ elemPayload t v
   | _, _ => []
 /-- Length-delimited payload of one repeated element (one occurrence each). -/
-def elemPayload : (t : FieldTy) → Val → Bytes
+def elemPayload : (t : ElemTy) → Val → Bytes
   | .scalar st, .scalar sv => payloadOf st sv
   | .message s, .message m =>
-      varintEncode (encodeMsg s m).length ++ encodeMsg s m
+      varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
   | _, _ => []
 end
+
+/-- Encode a canonical message against its canonical schema. -/
+def encodeMsg (s : CanonicalSchema) : Msg → Bytes := encodeMsgRaw s.fields
 
 end CanonicalProto

@@ -18,15 +18,15 @@ import CanonicalProtobuf.Proofs
 namespace CanonicalProto
 
 /-- A message known to be canonical. -/
-structure CanonicalMsg (s : Schema) where
+structure CanonicalMsg (s : CanonicalSchema) where
   val : Msg
   canon : canonMsg s val = true
 
 /-- The canonical encoder, as a function on canonical messages. -/
-def encode (s : Schema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.val
+def encode (s : CanonicalSchema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.val
 
 /-- The strict decoder. -/
-def decode (s : Schema) (b : Bytes) : Option (CanonicalMsg s) :=
+def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
   match h : decodeBodyCanon s b with
   | none => none
   | some m =>
@@ -35,7 +35,7 @@ def decode (s : Schema) (b : Bytes) : Option (CanonicalMsg s) :=
 /-! ### Soundness -/
 
 /-- The decoder only ever returns messages whose re-encoding is the input. -/
-theorem decode_sound {s : Schema} {b : Bytes} {m : CanonicalMsg s}
+theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
     (h : decode s b = some m) : encode s m = b := by
   unfold decode at h
   cases hd : decodeBodyCanon s b with
@@ -47,11 +47,11 @@ theorem decode_sound {s : Schema} {b : Bytes} {m : CanonicalMsg s}
       · rw [dif_pos hc] at h
         simp only [Option.some.injEq] at h
         subst h
-        exact decodeBodyCanon_sound hd
+        exact decodeBodyCanonRaw_sound hd
       · rw [dif_neg hc] at h; simp at h
 
 /-- The decoder is injective on canonical byte strings. -/
-theorem decode_injective {s : Schema} {b1 b2 : Bytes} {m : CanonicalMsg s}
+theorem decode_injective {s : CanonicalSchema} {b1 b2 : Bytes} {m : CanonicalMsg s}
     (h1 : decode s b1 = some m) (h2 : decode s b2 = some m) : b1 = b2 := by
   rw [← decode_sound h1, ← decode_sound h2]
 
@@ -59,14 +59,15 @@ theorem decode_injective {s : Schema} {b1 b2 : Bytes} {m : CanonicalMsg s}
 
 /-- `decodeBodyCanon` accepts the canonical encoding of every canonical
 message. -/
-theorem decodeBodyCanon_encodeMsg {s : Schema} {m : Msg} (hc : canonMsg s m = true) :
+theorem decodeBodyCanon_encodeMsg {s : CanonicalSchema} {m : Msg} (hc : canonMsg s m = true) :
     decodeBodyCanon s (encodeMsg s m) = some m := by
-  unfold decodeBodyCanon
-  rw [decodeBody_complete s 0 m hc (canonMsg_orderOk hc)]
+  unfold decodeBodyCanon decodeBodyCanonRaw encodeMsg
+  unfold canonMsg at hc
+  rw [decodeBodyRaw_complete s.fields 0 m hc (canonMsgRaw_orderOk hc)]
   simp [hc]
 
 /-- The decoder inverts the encoder on canonical messages. -/
-theorem decode_encode {s : Schema} (m : CanonicalMsg s) :
+theorem decode_encode {s : CanonicalSchema} (m : CanonicalMsg s) :
     decode s (encode s m) = some m := by
   unfold decode encode
   rw [decodeBodyCanon_encodeMsg m.canon]
@@ -77,7 +78,7 @@ theorem decode_encode {s : Schema} (m : CanonicalMsg s) :
 /-- `encode` and `decode` are mutually inverse and `encode` is injective: a
 bijection between canonical messages and the byte strings accepted by the
 decoder. -/
-theorem bijection (s : Schema) :
+theorem bijection (s : CanonicalSchema) :
     (∀ m : CanonicalMsg s, decode s (encode s m) = some m) ∧
     (∀ (b : Bytes) (m : CanonicalMsg s), decode s b = some m → encode s m = b) ∧
     (∀ (m1 m2 : CanonicalMsg s), encode s m1 = encode s m2 → m1 = m2) := by
@@ -91,7 +92,7 @@ theorem bijection (s : Schema) :
 
 /-- Every canonical message is recovered, and every accepted byte string is the
 encoding of a unique canonical message. -/
-theorem decode_eq_some_iff (s : Schema) (b : Bytes) (m : CanonicalMsg s) :
+theorem decode_eq_some_iff (s : CanonicalSchema) (b : Bytes) (m : CanonicalMsg s) :
     decode s b = some m ↔ encode s m = b := by
   constructor
   · exact decode_sound
