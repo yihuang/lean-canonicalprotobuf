@@ -13,14 +13,9 @@
     injective — a bijection between canonical messages and the byte strings
     that the decoder accepts.
 -/
-import CanonicalProtobuf.Proofs
+import CanonicalProtobuf.DecoderProofs
 
 namespace CanonicalProto
-
-/-- A message known to be canonical. -/
-structure CanonicalMsg (s : CanonicalSchema) where
-  val : Msg
-  canon : canonMsg s val = true
 
 /-- The canonical encoder, as a function on canonical messages. -/
 def encode (s : CanonicalSchema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.val
@@ -47,7 +42,8 @@ theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
       · rw [dif_pos hc] at h
         simp only [Option.some.injEq] at h
         subst h
-        exact decodeBodyCanonRaw_sound hd
+        show (encodeMsgRaw s.fields m').toBytes = b
+        rw [decodeBodyCanonRaw_sound hd, toByteList_toBytes]
       · rw [dif_neg hc] at h; simp at h
 
 /-- The decoder is injective on canonical byte strings. -/
@@ -63,15 +59,16 @@ theorem decodeBodyCanon_encodeMsg {s : CanonicalSchema} {m : Msg} (hc : canonMsg
     decodeBodyCanon s (encodeMsg s m) = some m := by
   unfold decodeBodyCanon decodeBodyCanonRaw encodeMsg
   unfold canonMsg at hc
-  rw [decodeBodyRaw_complete s.fields 0 m hc (canonMsgRaw_orderOk hc)]
+  rw [toBytes_toByteList, decodeBodyRaw_complete s.fields 0 m hc (canonMsgRaw_orderOk hc)]
   simp [hc]
 
 /-- The decoder inverts the encoder on canonical messages. -/
 theorem decode_encode {s : CanonicalSchema} (m : CanonicalMsg s) :
     decode s (encode s m) = some m := by
   unfold decode encode
-  rw [decodeBodyCanon_encodeMsg m.canon]
-  simp [m.canon]
+  have hmc : canonMsg s m.val = true := m.canon
+  rw [decodeBodyCanon_encodeMsg hmc]
+  simp [hmc]
 
 /-! ### The bijection -/
 

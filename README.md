@@ -12,20 +12,24 @@ theorem bijection (s : CanonicalSchema) :
 ```
 
 Status: **every theorem is proved, no `sorry`**, no dependencies beyond Lean core
-(≈3.8k lines). The only axioms are `propext`, `Quot.sound` and `Classical.choice`.
+(≈4.3k lines). The only axioms are `propext`, `Quot.sound` and `Classical.choice`.
 
 ```
 CanonicalProtobuf/
-  Wire.lean        minimal varints, little-endian fixed integers, length prefixes
-  Model.lean       schemas, values, the canonicity predicate `canonMsg`
+  Wire.lean        minimal varints, little-endian fixed integers, length prefixes;
+                   `Bytes = ByteArray` with an internal list view `ByteList`
+  Model.lean       schemas, values, the canonicity predicate `canonMsg`,
+                   `CanonicalMsg`
+  Equality.lean    structural equality on values/types/schemas (`BEq`, `DecidableEq`)
   Encode.lean      the canonical encoder
   Decode.lean      the strict decoder
-  Proofs.lean      payload lemmas; decoder soundness and completeness
+  PayloadProofs.lean  payload codecs: soundness and completeness lemmas
+  DecoderProofs.lean  decoder soundness and completeness
   Bijection.lean   `encode`/`decode` on canonical messages; the bijection
+  Build.lean       correct-by-construction message builder (`Struct`, `Slot`, `build`)
   SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
   SchemaMacro.lean   the `schema%` term notation
-  Build.lean       field-descriptor message builder checked against `CanonicalSchema`
-  Examples.lean    47 build-time checks (round trips, rejections, parsing)
+  Tests.lean       58 build-time checks (round trips, rejections, parsing, building)
 ```
 
 ## Why canonical, not merely deterministic
@@ -77,8 +81,8 @@ def alice : Msg :=
 #eval (decode userSchema (bytes [0x10, 0x80, 0x00])).isNone      -- true: over-long varint
 ```
 
-(`bytes : List Nat → Bytes` is a convenience from `Examples.lean`; `Bytes` is
-`List UInt8`.)
+(`bytes : List Nat → Bytes` is a convenience from `Wire.lean`; `Bytes` is
+Lean's `ByteArray`.)
 
 The same schema can be written directly in proto3 source syntax:
 
@@ -99,8 +103,8 @@ proof.  The parser is also available as a function: `parseSchema (src : String)`
 and `parseMessage (src : String) (name : String)` return
 `Except String CanonicalSchema`.  The public encoder, decoder and canonicity
 predicate take `CanonicalSchema`; the well-formedness constraint is part of the
-type rather than a re-checked side condition.  A `CanonicalSchema` coerces to
-`Schema` for low-level interop.
+type rather than a re-checked side condition.  Use `s.fields` to get the
+underlying raw `Schema` for low-level interop.
 
 A type name that is not declared in the source is resolved as a Lean identifier
 of type `CanonicalSchema`, so an existing schema can be reused as a nested
@@ -155,9 +159,10 @@ and the API about canonical messages:
 | layer | type | role |
 |---|---|---|
 | `encodeMsg : CanonicalSchema → Msg → Bytes` | total | encodes any message; only correct on canonical ones |
-| `decodeBody : CanonicalSchema → Nat → Bytes → Option Msg` | strict | decoder entry point, well-founded recursion on the buffer length |
-| `decodeBodyCanon : CanonicalSchema → Bytes → Option Msg` | strict | `decodeBody s 0 b`, then `canonMsg` re-validation |
+| `decodeBodyRaw : Schema → Nat → ByteList → Option Msg` | strict | raw decoder entry point, well-founded recursion on the buffer length |
+| `decodeBodyCanon : CanonicalSchema → Bytes → Option Msg` | strict | `decodeBodyRaw` on the list view, then `canonMsg` re-validation |
 | `encode` / `decode` | `CanonicalMsg s ↔ Bytes` | the verified API |
+| `build : CanonicalSchema → Struct s.fields → CanonicalMsg s` | total | the construction API (see below) |
 
 The underlying recursive engine over raw `Schema`s is exposed with explicit
 `Raw` names (`canonMsgRaw`, `encodeMsgRaw`, `decodeBodyRaw`,
@@ -165,9 +170,12 @@ The underlying recursive engine over raw `Schema`s is exposed with explicit
 fields use internally.  Public schema construction and the verified API use
 `CanonicalSchema`.
 
-`CanonicalMsg s` is the subtype `{m // canonMsg s m = true}`, so a non-canonical
-value cannot even be passed to `encode`; `decode` returns `Option (CanonicalMsg s)`
-and is therefore total with no separate validity check at the call site.
+`CanonicalMsg s` is `CanonMsg s.fields`, where `CanonMsg` is the structure
+`{ val : Msg // canonMsgRaw s val = true }`.  A non-canonical value cannot even
+be passed to `encode`; `decode` returns `Option (CanonicalMsg s)` and is
+therefore total with no separate validity check at the call site.  Defining the
+certified form for a raw `Schema` (`CanonMsg`) is what lets nested messages —
+whose schema is stored raw in `FieldTy.message` — carry their own proof.
 
 For any canonical message:
 
@@ -202,9 +210,9 @@ sharing its number, and a packed run as one `.repeated` entry.
 | schema field numbers positive, bounded and strictly increasing | `CanonicalSchema` (proved by `schema%` / `parseSchema`, required by the public API) |
 | `bool` ∈ {0, 1}; integers in their declared range | `SVal.ok`, `inRange` |
 | `int32`/`enum` sign-extended to 64 bits on the wire; `sint*` zigzag | `inRange`, `Encode` |
-| strings valid UTF-8 (no overlong forms, no surrogates) | `utf8Valid` |
+| strings valid UTF-8 (no overlong forms, no surrogates) | `utf8Valid` (= Lean core's `ByteArray.validateUTF8`) |
 | minimal varints; exactly 4/8 bytes for `fixed32`/`fixed64` | `Wire.lean` |
-| over-long varints, unpacked runs, unknown fields, wrong order, duplicates, trailing bytes rejected | `decodeBody` |
+| over-long varints, unpacked runs, unknown fields, wrong order, duplicates, trailing bytes rejected | `decodeBodyRaw` |
 
 ## Scope
 
@@ -235,13 +243,13 @@ encoding, for every `n`), `varintDecode_sound` (successful decode implies the
 input *is* the minimal encoding), `leRead_leBytes`/`leRead_bytes` (fixed-width
 round trips), `split_sound`/`split_of_length` (length prefixes).
 
-**Payloads** (`Proofs.lean`) — `parseScalarPayload_sound`/`_complete`,
+**Payloads** (`PayloadProofs.lean`) — `parseScalarPayload_sound`/`_complete`,
 `parseLen_sound`/`_complete`, `unpack_sound`/`unpack_complete`: the scalar,
 length-delimited and packed-run codecs are inverse on canonical payloads.
 `parsePiece_full_sound` and `parsePiece_complete` lift this to whole fields and
 carry the matching encoder equation.
 
-**Decoder** (`Proofs.lean`, `Bijection.lean`)
+**Decoder** (`DecoderProofs.lean`, `Bijection.lean`)
 
 | theorem | statement |
 |---|---|
@@ -269,11 +277,20 @@ core proofs still work on the underlying `Schema` (nested fields store raw
 schemas in `FieldTy.message`/`ElemTy.message`), which is why the raw engine
 functions carry explicit `Raw` names.
 
-`Build.lean` builds on that type: a message is assembled from `CanonField`
-descriptors (`mkMsg`, `fieldsToMsg`) whose `canonMsg_of_checks` theorem needs
-only the decidable `fieldChecks` matching the descriptor list against the
-schema — field-number positivity is discharged by the schema's `wf` proof
-(`findField_pos_of_wf`).
+**Messages are built correct by construction.**  `decode` is one producer of
+`CanonicalMsg`; `Build.lean` is the other, and it takes *data* rather than
+bytes.  A `Slot ty` describes what one field of type `ty` can hold (indexed by
+`ty`, with packed/unpacked repeated scalars separated by the index), and
+`Struct s` is a field chain indexed by the schema itself, so field order,
+field count, known-field-ness, types and multiplicity are properties of the
+term, not runtime checks.  The user supplies host values (`String`, `UInt32`,
+`Int32`, `Bool`, ...) through the `Slot` smart constructors; `Host.encode`
+maps them to `SVal` with `Host.encode_ok`, and the constructors turn proto3
+defaults into absence (`Slot.uint32 0` is `none`).  `Struct.toMsg_canon`
+proves once, for every well-formed schema, that the assembled message is
+canonical, and `build s x` applies it to a `CanonicalSchema`; no proof
+obligation reaches the caller.  Schema `wf` is consumed here (positivity and
+strict increase of field numbers) — the codec proofs themselves do not need it.
 
 **Canonicity is a predicate, not a normalisation function.**
 `canonMsg s : Msg → Bool` characterises legal values, and the theorems are stated
@@ -290,15 +307,15 @@ occurrences: it conses each parsed element and requires that non-increasing fiel
 numbers occur only on repeated fields. An earlier design merged during parsing,
 which complicated both the decoder and its proof considerably.
 
-**Termination is well-founded recursion on the buffer length.** `decodeBody`
-recurses on a *suffix* of its input rather than on a subterm, so no structural
+**Termination is well-founded recursion on the buffer length.**
+`decodeBodyRaw` recurses on a *suffix* of its input rather than on a subterm, so no structural
 decrease is available — but no fuel argument is needed either: every parse step
 consumes at least one byte (`varintDecode_lt`, `leRead`, `split`), so both the
 remaining buffer and a nested message's chunk are strictly shorter than the
 buffer being parsed. Both `decodeBodyRaw` and `unpackAux` are therefore declared
 `termination_by b.length`, and `decreasing_by` discharges the two obligations
-from the "returns a suffix" lemmas `parsePiece_snd_lt` and `parsePiece_chunk_le`;
-`utf8Valid` already used the same device. An earlier version threaded an explicit
+from the "returns a suffix" lemmas `parsePiece_snd_lt` and `parsePiece_chunk_le`.
+An earlier version threaded an explicit
 `Nat` fuel instead, which made every completeness statement carry a
 `(encodeMsg s m).length ≤ fuel` hypothesis for no mathematical gain.
 
@@ -326,7 +343,10 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Examples.lean` runs 47 checks at compile time; a failing check fails the build:
+`Tests.lean` runs 58 checks at compile time; a failing check fails the build.
+It is part of the library target (`globs` in `lakefile.toml`) but is not
+imported by `CanonicalProtobuf`, so `import CanonicalProtobuf` neither exposes
+the fixtures nor runs `#eval`.
 
 ```
 ok: person encodes to the expected bytes

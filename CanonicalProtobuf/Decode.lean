@@ -14,10 +14,10 @@ namespace CanonicalProto
 /-- The result of parsing one field payload. -/
 inductive Piece where
   | full (v : Val)
-  | body (s : Schema) (chunk : Bytes)
+  | body (s : Schema) (chunk : ByteList)
 
 /-- Parse one scalar payload according to the wire class of `st`. -/
-def parseScalarPayload (st : ScalarTy) (b : Bytes) : Option (SVal × Bytes) :=
+def parseScalarPayload (st : ScalarTy) (b : ByteList) : Option (SVal × ByteList) :=
   match st.cls with
   | .varint =>
       match varintDecode b with
@@ -37,10 +37,10 @@ def parseScalarPayload (st : ScalarTy) (b : Bytes) : Option (SVal × Bytes) :=
       | some (n, r) =>
           match split n r with
           | none => none
-          | some (chunk, r') => some (.s chunk, r')
+          | some (chunk, r') => some (.s chunk.toBytes, r')
 
 /-- A scalar payload consumes at least one byte. -/
-theorem parseScalarPayload_len_lt (st : ScalarTy) {b : Bytes} {v : SVal} {r : Bytes}
+theorem parseScalarPayload_len_lt (st : ScalarTy) {b : ByteList} {v : SVal} {r : ByteList}
     (h : parseScalarPayload st b = some (v, r)) : r.length < b.length := by
   cases hcls : st.cls
   · cases hb : varintDecode b with
@@ -85,7 +85,7 @@ set_option linter.unusedVariables false in
 /-- Read a packed run, stopping at the end of the buffer or at the first
 payload that does not parse.  The match on `parseScalarPayload` is named because
 `decreasing_by` needs its equation. -/
-def unpackAux (st : ScalarTy) : Bytes → Option (List SVal × Bytes)
+def unpackAux (st : ScalarTy) : ByteList → Option (List SVal × ByteList)
   | [] => some ([], [])
   | x :: xs =>
       match hparse : parseScalarPayload st (x :: xs) with
@@ -101,13 +101,13 @@ decreasing_by
   omega
 
 /-- Read a packed run, requiring it to consume the whole buffer. -/
-def unpack (st : ScalarTy) (b : Bytes) : Option (List SVal) :=
+def unpack (st : ScalarTy) (b : ByteList) : Option (List SVal) :=
   match unpackAux st b with
   | none => none
   | some (vs, r) => if r.isEmpty then some vs else none
 
 /-- Parse a length-delimited payload (varint length, then that many bytes). -/
-def parseLen (b : Bytes) : Option (Bytes × Bytes) :=
+def parseLen (b : ByteList) : Option (ByteList × ByteList) :=
   match varintDecode b with
   | none => none
   | some (n, r) =>
@@ -116,7 +116,7 @@ def parseLen (b : Bytes) : Option (Bytes × Bytes) :=
       | some (chunk, r') => some (chunk, r')
 
 /-- The parsed chunk is a prefix of the buffer and the rest is strictly shorter. -/
-theorem parseLen_len {b : Bytes} {chunk r : Bytes}
+theorem parseLen_len {b : ByteList} {chunk r : ByteList}
     (h : parseLen b = some (chunk, r)) : chunk.length ≤ b.length ∧ r.length < b.length := by
   cases hb : varintDecode b with
   | none => simp [parseLen, hb] at h
@@ -135,7 +135,7 @@ theorem parseLen_len {b : Bytes} {chunk r : Bytes}
           exact ⟨by omega, by omega⟩
 
 /-- Parse the payload of a field of type `ty`, requiring wire type `wt`. -/
-def parsePiece (ty : FieldTy) (wt : Nat) (b : Bytes) : Option (Piece × Bytes) :=
+def parsePiece (ty : FieldTy) (wt : Nat) (b : ByteList) : Option (Piece × ByteList) :=
   if wt = (ty.expectedWire).code then
     match ty with
     | .scalar st => (parseScalarPayload st b).map (fun (v, r) => (.full (.scalar v), r))
@@ -168,8 +168,8 @@ theorem map_inv {α β : Type} {f : α → β} {o : Option α} {y : β}
   | none => simp [Option.map] at h
   | some x => exact ⟨x, rfl, by simpa [Option.map] using h⟩
 
-theorem map_len_lt {st : ScalarTy} {b : Bytes} {p : Piece} {r : Bytes}
-    (h : Option.map (fun x : SVal × Bytes => (Piece.full (Val.scalar x.1), x.2))
+theorem map_len_lt {st : ScalarTy} {b : ByteList} {p : Piece} {r : ByteList}
+    (h : Option.map (fun x : SVal × ByteList => (Piece.full (Val.scalar x.1), x.2))
             (parseScalarPayload st b) = some (p, r)) : r.length < b.length := by
   obtain ⟨⟨v, r0⟩, hq, hpe⟩ := map_inv h
   simp only [Prod.mk.injEq] at hpe
@@ -177,7 +177,7 @@ theorem map_len_lt {st : ScalarTy} {b : Bytes} {p : Piece} {r : Bytes}
   exact parseScalarPayload_len_lt st hq
 
 /-- A parsed payload leaves a strictly shorter buffer behind. -/
-theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : Bytes} {p : Piece} {r : Bytes}
+theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : ByteList} {p : Piece} {r : ByteList}
     (h : parsePiece ty wt b = some (p, r)) : r.length < b.length := by
   cases ty with
   | scalar st =>
@@ -237,8 +237,8 @@ theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : Bytes} {p : Piece} {r :
           · simp at h
 
 /-- The chunk of a `.body` piece is a prefix of the buffer. -/
-theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : Bytes} {sch : Schema}
-    {chunk r : Bytes} (h : parsePiece ty wt b = some (.body sch chunk, r)) :
+theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Schema}
+    {chunk r : ByteList} (h : parsePiece ty wt b = some (.body sch chunk, r)) :
     chunk.length ≤ b.length := by
   cases ty with
   | message s =>
@@ -295,15 +295,15 @@ theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : Bytes} {sch : Schema}
 
 /-- The leftover of a parsed payload is strictly shorter.  Stated for the
 result pair, which is the form termination and the soundness induction use. -/
-theorem parsePiece_snd_lt {ty : FieldTy} {wt : Nat} {b : Bytes} {pr : Piece × Bytes}
+theorem parsePiece_snd_lt {ty : FieldTy} {wt : Nat} {b : ByteList} {pr : Piece × ByteList}
     (h : parsePiece ty wt b = some pr) : pr.2.length < b.length := by
   obtain ⟨p, r⟩ := pr
   exact parsePiece_len_lt h
 
 /-- A nested message's chunk is a prefix of the buffer.  Stated for the result
 pair, given the equation identifying the piece. -/
-theorem parsePiece_chunk_le {ty : FieldTy} {wt : Nat} {b : Bytes} {pr : Piece × Bytes}
-    (h : parsePiece ty wt b = some pr) {sch : Schema} {chunk : Bytes}
+theorem parsePiece_chunk_le {ty : FieldTy} {wt : Nat} {b : ByteList} {pr : Piece × ByteList}
+    (h : parsePiece ty wt b = some pr) {sch : Schema} {chunk : ByteList}
     (hp : pr.1 = .body sch chunk) : chunk.length ≤ b.length := by
   obtain ⟨p, r⟩ := pr
   change p = .body sch chunk at hp
@@ -319,7 +319,7 @@ def assemble : FieldTy → Msg → Option Val
 set_option linter.unusedVariables false in
 /-- Decode a complete message body.  The matches are named because
 `decreasing_by` needs their equations; they are not used in the body. -/
-def decodeBodyRaw (s : Schema) (last : Nat) : Bytes → Option Msg
+def decodeBodyRaw (s : Schema) (last : Nat) : ByteList → Option Msg
   | [] => some []
   | x :: xs =>
       match hvar : varintDecode (x :: xs) with
@@ -355,17 +355,14 @@ decreasing_by
     | (have hp := parsePiece_chunk_le hpiece hpc; omega)
 
 /-- Strict decoding over a raw schema: parse, then reject non-canonical values. -/
-def decodeBodyCanonRaw (s : Schema) (b : Bytes) : Option Msg :=
+def decodeBodyCanonRaw (s : Schema) (b : ByteList) : Option Msg :=
   match decodeBodyRaw s 0 b with
   | none => none
   | some m => if canonMsgRaw s m then some m else none
 
-/-- Strict decoding at a message boundary against a canonical schema. -/
+/-- Strict decoding at a message boundary against a canonical schema.  Takes
+the public `ByteArray` byte string. -/
 def decodeBodyCanon (s : CanonicalSchema) (b : Bytes) : Option Msg :=
-  decodeBodyCanonRaw s.fields b
-
-/-- Decode a complete message body against a canonical schema. -/
-def decodeBody (s : CanonicalSchema) (last : Nat) (b : Bytes) : Option Msg :=
-  decodeBodyRaw s.fields last b
+  decodeBodyCanonRaw s.fields b.toByteList
 
 end CanonicalProto

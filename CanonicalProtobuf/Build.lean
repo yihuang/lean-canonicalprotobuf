@@ -1,31 +1,40 @@
 /-
-  Canonical Protobuf: proof-carrying message construction.
+  Canonical Protobuf: correct-by-construction message building.
 
-  Codecs assemble messages from field descriptors (`CanonField`): each
-  descriptor carries its field number, schema type, multiplicity, encoded
-  values, the field-level canonicity proof, and (for singular fields) the
-  at-most-one-occurrence side condition.  A descriptor list that matches a
-  `CanonicalSchema` passes `fieldChecks`; `canonMsg_of_checks` turns that
-  decidable check into message canonicity in one step.
+  `decode` turns bytes into a `CanonicalMsg`; this file is the other producer of
+  such values: *data* in the hands of a Lean program.
 
-  Because the schema is a `CanonicalSchema`, well-formedness (positive,
-  bounded, strictly increasing field numbers and recursively well-formed
-  nested messages) is already a type-level invariant: `fieldChecks` only has
-  to verify that the descriptors match the schema, not re-validate the schema
-  itself.
+  A message is built in layers, and every layer removes a class of mistakes at
+  the type level:
+
+  * `Host st` — the Lean type a user holds for a scalar (`UInt32`, `Int32`,
+    `Bool`, `String`, ...).  `Host.encode` maps it to the model's `SVal` and
+    `Host.encode_ok` proves the result is `SVal.ok` (in range, valid UTF-8, ...,
+    with UTF-8 validity delegated to Lean's own `Boolean.validateUTF8`).
+  * `Slot ty` — what one schema field can hold.  A `Slot` is indexed by the
+    field type, so a string cannot be put in an `int32` field; plain scalar
+    slots take `Option`, where `none` means "omitted" and the smart
+    constructors (`Slot.uint32`, `Slot.string`, ...) turn the proto3 default
+    into `none` automatically; repeated slots are separated into packed and
+    unpacked so the multiplicity invariant is part of the type.
+  * `Struct s` — a field chain indexed by the schema itself: `cons` takes the
+    slot for the *first* field and recurses into the rest.  Field order, field
+    numbers, known-field-ness, and multiplicity are therefore guaranteed by the
+    shape of the term, not checked afterwards.
+  * `Struct.toMsg_canon` proves once, for every well-formed schema and every
+    `Struct s`, that the assembled message is canonical; `build s` applies it
+    to a `CanonicalSchema` and returns a `CanonicalMsg s`.  No proof obligation
+    ever reaches the caller.
+
+  The file also contains the algebra of the canonicity predicate (`numsOk`,
+  `sortedOk`, `fieldsOk` are closed under concatenating increasing blocks) that
+  the one-off proof uses.
 -/
-import CanonicalProtobuf.SchemaSource
+import CanonicalProtobuf.Model
 
 namespace CanonicalProto
 
-/-! ### Assembling messages from field lists -/
-
-/-- Assemble a message from a list of `(field number, values)` entries, dropping absent fields.
-Field numbers must increase; a repeated field carries one entry with one value per element, and a
-singular field carries a list of length at most one. -/
-def mkMsg (_s : Schema) : List (Nat × List Val) → Msg
-  | [] => []
-  | (n, vs) :: rest => vs.map (fun v => (n, v)) ++ mkMsg _s rest
+/-! ### Algebra of the canonicity predicate -/
 
 theorem numsOk_append {a b : Msg} (ha : numsOk a = true) (hb : numsOk b = true) :
     numsOk (a ++ b) = true := by
@@ -70,19 +79,6 @@ theorem fieldsOk_map_same {s : Schema} {n : Nat} {vs : List Val} {ty : FieldTy}
     simp only [Bool.and_eq_true]
     refine ⟨?_, ih (fun w hw => hc w (List.mem_cons_of_mem _ hw))⟩
     simp [hf, hc v (List.mem_cons_self ..)]
-
-theorem mem_mkMsg_fst {s : Schema} {fs : List (Nat × List Val)} {e : Nat × Val}
-    (h : e ∈ mkMsg s fs) : e.1 ∈ fs.map Prod.fst := by
-  induction fs with
-  | nil => simp [mkMsg] at h
-  | cons p rest ih =>
-    obtain ⟨n, vs⟩ := p
-    rw [mkMsg, List.mem_append] at h
-    rcases h with h | h
-    · simp only [List.mem_map] at h
-      obtain ⟨v, _, rfl⟩ := h
-      simp
-    · exact List.mem_cons_of_mem _ (ih h)
 
 /-- `sortedOk` composes across a concatenation whose boundary is strictly increasing. -/
 theorem sortedOk_append {s : Schema} {a b : Msg}
@@ -139,174 +135,437 @@ theorem sortedOk_same_num {s : Schema} {n : Nat} {vs : List Val}
         simp [hmul]
       exact hstep
 
-theorem mkMsg_sorted_ok {s : Schema} {fs : List (Nat × List Val)}
-    (h : (fs.map Prod.fst).Pairwise (· < ·))
-    (hmulti : ∀ p ∈ fs, 1 < p.2.length → isMultiField s p.1 = true) :
-    sortedOk s (mkMsg s fs) = true := by
-  induction fs with
-  | nil => simp [mkMsg, sortedOk]
-  | cons p rest ih =>
-    obtain ⟨n, vs⟩ := p
-    simp only [List.map_cons, List.pairwise_cons] at h
-    obtain ⟨h1, h2⟩ := h
-    have hrest := ih h2 (fun q hq => hmulti q (List.mem_cons_of_mem _ hq))
-    have hvs : sortedOk s (vs.map fun v => (n, v)) = true :=
-      sortedOk_same_num (fun hl => hmulti (n, vs) (List.mem_cons_self ..) hl)
-    have hassoc : mkMsg s ((n, vs) :: rest) = (vs.map fun v => (n, v)) ++ mkMsg s rest := rfl
-    rw [hassoc]
-    refine sortedOk_append hvs hrest ?_
-    intro x hx y hy
-    simp only [List.mem_map] at hx
-    obtain ⟨v, _, rfl⟩ := hx
-    have hy' : y.1 ∈ rest.map Prod.fst := mem_mkMsg_fst (s := s) hy
-    exact h1 y.1 hy'
+/-! ### Schema lookup facts -/
 
-theorem mkMsg_canon {s : Schema} {fs : List (Nat × List Val)}
-    (hnums : ∀ p ∈ fs, 1 ≤ p.1)
-    (hsorted : (fs.map Prod.fst).Pairwise (· < ·))
-    (hfields : ∀ p ∈ fs, ∃ ty, findField s p.1 = some ty ∧ ∀ v ∈ p.2, canonField ty v = true)
-    (hmulti : ∀ p ∈ fs, 1 < p.2.length → isMultiField s p.1 = true) :
-    canonMsgRaw s (mkMsg s fs) = true := by
-  have hnumsOk : ∀ (g : List (Nat × List Val)), (∀ p ∈ g, 1 ≤ p.1) →
-      numsOk (mkMsg s g) = true := by
-    intro g
-    induction g with
-    | nil => intro _; simp [mkMsg, numsOk]
-    | cons p rest ih =>
-      intro hg
-      obtain ⟨n, vs⟩ := p
-      have hp : 1 ≤ n := hg (n, vs) (List.mem_cons_self ..)
-      have hrest : ∀ q ∈ rest, 1 ≤ q.1 := fun q hq => hg q (List.mem_cons_of_mem _ hq)
-      have heq : mkMsg s ((n, vs) :: rest) = (vs.map fun v => (n, v)) ++ mkMsg s rest := rfl
-      rw [heq]
-      exact numsOk_append (numsOk_map_same hp) (ih hrest)
-  have hfieldsOk : ∀ (g : List (Nat × List Val)),
-      (∀ p ∈ g, ∃ ty, findField s p.1 = some ty ∧ ∀ v ∈ p.2, canonField ty v = true) →
-      fieldsOk s (mkMsg s g) = true := by
-    intro g
-    induction g with
-    | nil => intro _; simp [mkMsg, fieldsOk]
-    | cons p rest ih =>
-      intro hg
-      obtain ⟨n, vs⟩ := p
-      obtain ⟨ty, hf, hc⟩ := hg (n, vs) (List.mem_cons_self ..)
-      have hrest := ih (fun q hq => hg q (List.mem_cons_of_mem _ hq))
-      have heq : mkMsg s ((n, vs) :: rest) = (vs.map fun v => (n, v)) ++ mkMsg s rest := rfl
-      rw [heq]
-      exact fieldsOk_append (fieldsOk_map_same hf hc) hrest
-  have hsortOk := mkMsg_sorted_ok hsorted hmulti
-  simp [canonMsgRaw, hnumsOk fs hnums, hsortOk, hfieldsOk fs hfields]
+/-- Looking up the number of the head field finds the head field. -/
+@[simp] theorem findField_head (n : Nat) (ty : FieldTy) (rest : Schema) :
+    findField ((n, ty) :: rest) n = some ty := by
+  simp [findField, List.find?]
 
-/-! ### Canonical field descriptors -/
+/-- Looking up any *other* number skips the head field. -/
+theorem findField_tail {n m : Nat} {ty : FieldTy} {rest : Schema} (h : m ≠ n) :
+    findField ((m, ty) :: rest) n = findField rest n := by
+  have hmn : (m == n) = false := by simp [beq_iff_eq, h]
+  simp [findField, List.find?, hmn]
 
-/-- Whether a field may occur once or many times. -/
-inductive FieldShape where
-  | single
-  | multi
-deriving DecidableEq
+@[simp] theorem isMultiField_head (n : Nat) (ty : FieldTy) (rest : Schema) :
+    isMultiField ((n, ty) :: rest) n = ty.isMulti := by
+  simp [isMultiField, findField_head]
 
-/-- A protobuf field occurrence list: its field number, schema type, multiplicity, the values it
-encodes, the proof that every value is canonical for the type, and the fact that a `single` field
-carries at most one value. -/
-structure CanonField where
-  num : Nat
-  ty : FieldTy
-  shape : FieldShape
-  vals : List Val
-  canon : ∀ v ∈ vals, canonField ty v = true
-  short : shape = .single → vals.length ≤ 1
+/-- `isMultiField` skips the head when looking up a different number. -/
+theorem isMultiField_tail {n m : Nat} {ty : FieldTy} {rest : Schema} (h : m ≠ n) :
+    isMultiField ((m, ty) :: rest) n = isMultiField rest n := by
+  simp [isMultiField, findField_tail h]
 
-/-- The `(number, values)` pair of a descriptor, for `mkMsg`. -/
-@[reducible] def CanonField.pair (f : CanonField) : Nat × List Val := (f.num, f.vals)
+/-- `sortedOk` ignores the schema head when every entry number is greater than it. -/
+theorem sortedOk_cons_gt {n : Nat} {ty : FieldTy} {rest : Schema} :
+    ∀ (m : Msg), (∀ e ∈ m, n < e.1) → sortedOk ((n, ty) :: rest) m = sortedOk rest m
+  | [], _ => by simp [sortedOk]
+  | [_], _ => by simp [sortedOk]
+  | (k1, v1) :: (k2, v2) :: t, h => by
+      have hk1 : n < k1 := h (k1, v1) (by simp)
+      have hne : k1 ≠ n := by omega
+      have ht : ∀ e ∈ (k2, v2) :: t, n < e.1 := fun e he => h e (by simp [he])
+      have ih := sortedOk_cons_gt (n := n) (ty := ty) (rest := rest) ((k2, v2) :: t) ht
+      simp only [sortedOk]
+      rw [isMultiField_tail (m := n) (ty := ty) (rest := rest) (Nat.ne_of_lt hk1), ih]
 
-/-- Assemble a message from a list of field descriptors. -/
-@[reducible] def fieldsToMsg (s : CanonicalSchema) (fs : List CanonField) : Msg :=
-  mkMsg s.fields (fs.map fun f => (f.num, f.vals))
+/-- `fieldsOk` ignores entries whose numbers are all greater than the head's. -/
+theorem fieldsOk_cons_gt {n : Nat} {ty : FieldTy} {rest : Schema} :
+    ∀ (m : Msg), (∀ e ∈ m, n < e.1) →
+      fieldsOk ((n, ty) :: rest) m = fieldsOk rest m
+  | [], _ => by simp [fieldsOk]
+  | (k, v) :: t, h => by
+      have hk : n < k := h (k, v) (by simp)
+      have hrest : ∀ e ∈ t, n < e.1 := fun e he => h e (by simp [he])
+      have hfind : findField ((n, ty) :: rest) k = findField rest k :=
+        findField_tail (by omega)
+      simp only [fieldsOk, hfind]
+      exact congrArg _ (fieldsOk_cons_gt t hrest)
 
-/-- Whether the schema has field `num` with type `ty` (checked with the library's structural
-`BEq FieldTy`). -/
-def fieldTyCheck (s : Schema) (num : Nat) (ty : FieldTy) : Bool :=
-  match findField s num with
-  | some ty' => ty' == ty
-  | none => false
+/-! ### Proof-carrying values -/
 
-theorem fieldTyCheck_eq {s : Schema} {num : Nat} {ty : FieldTy}
-    (h : fieldTyCheck s num ty = true) : findField s num = some ty := by
-  unfold fieldTyCheck at h
-  cases hf : findField s num with
-  | none => simp [hf] at h
-  | some ty' =>
-    simp only [hf] at h
-    have heq : FieldTy.beq ty' ty = true := h
-    rw [FieldTy.beq_eq ty' ty heq]
+/-- A single field occurrence value, together with the proof that it is
+canonical for its field type. -/
+structure Wrapped (ty : FieldTy) where
+  val : Val
+  canon : canonField ty val = true
 
-/-- A list of field numbers is strictly increasing. -/
-def sortedNums : List Nat → Bool
-  | [] => true
-  | [_] => true
-  | a :: b :: r => decide (a < b) && sortedNums (b :: r)
+/-- Escape hatch: wrap a raw value after checking it (`none` if it is not
+canonical for `ty`). -/
+def Wrapped.of? (ty : FieldTy) (v : Val) : Option (Wrapped ty) :=
+  if h : canonField ty v = true then some ⟨v, h⟩ else none
 
-theorem sortedNums_pairwise {l : List Nat} (h : sortedNums l = true) : l.Pairwise (· < ·) := by
-  induction l with
-  | nil => simp
-  | cons a rest ih =>
-    cases rest with
-    | nil => simp
-    | cons b r =>
-      rw [sortedNums] at h
-      obtain ⟨h1, h2⟩ := (Bool.and_eq_true ..).mp h
-      have hlt : a < b := by simpa using h1
-      have hp : (b :: r).Pairwise (· < ·) := ih h2
-      have hsplit := List.pairwise_cons.mp hp
-      rw [List.pairwise_cons]
-      refine ⟨?_, hp⟩
-      intro c hc
-      rcases List.mem_cons.mp hc with rfl | hc'
-      · exact hlt
-      · exact Nat.lt_trans hlt (hsplit.1 c hc')
+/-- A nonempty packed run of scalars, all in range. -/
+structure PackedRun (st : ScalarTy) where
+  vs : List SVal
+  nonempty : vs ≠ []
+  ok : ∀ v ∈ vs, SVal.ok st v = true
 
-/-- The decidable side conditions for a descriptor list against a canonical schema: field numbers
-strictly increasing, each field's type present in the schema at its number, and multiplicity
-matching the schema.  Positivity of field numbers comes for free from the schema's
-well-formedness proof. -/
-def fieldChecks (s : CanonicalSchema) (fs : List CanonField) : Bool :=
-  sortedNums (fs.map (fun f => f.num)) &&
-  fs.all (fun f => fieldTyCheck s.fields f.num f.ty) &&
-  fs.all (fun f => match f.shape with
-    | .single => true
-    | .multi => isMultiField s.fields f.num)
+/-- One occurrence of an unpacked repeated scalar. -/
+structure UnpackedElem (st : ScalarTy) where
+  v : SVal
+  ok : SVal.ok st v = true
 
-/-- **The single canonicity theorem**: a descriptor list passing `fieldChecks` against a canonical
-schema assembles into a canonical message. -/
-theorem canonMsg_of_checks {s : CanonicalSchema} {fs : List CanonField}
-    (h : fieldChecks s fs = true) :
-    canonMsg s (fieldsToMsg s fs) = true := by
-  unfold fieldChecks at h
-  simp only [Bool.and_eq_true] at h
-  obtain ⟨⟨hsort, hfind⟩, hmulti⟩ := h
-  simp only [List.all_eq_true] at hfind hmulti
-  apply mkMsg_canon
-  · intro p hp
-    simp only [List.mem_map] at hp
-    obtain ⟨f, hf, rfl⟩ := hp
-    have hty := fieldTyCheck_eq (hfind f hf)
-    exact findField_pos_of_wf s.fields s.wf f.num f.ty hty
-  · have h := sortedNums_pairwise hsort
-    simpa [List.map_map, Function.comp_def, CanonField.pair] using h
-  · intro p hp
-    simp only [List.mem_map] at hp
-    obtain ⟨f, hf, rfl⟩ := hp
-    exact ⟨f.ty, fieldTyCheck_eq (hfind f hf), f.canon⟩
-  · intro p hp hlen
-    simp only [List.mem_map] at hp
-    obtain ⟨f, hf, rfl⟩ := hp
-    cases hs : f.shape with
-    | multi =>
-      have := hmulti f hf
-      simpa [hs] using this
-    | single =>
-      have := f.short hs
-      simp only at hlen
-      omega
+/-! ### Slots: what one field can hold -/
+
+/-- The content of one field of a message, indexed by the field's type.  The
+constructors mirror the four `FieldTy` shapes; the packed/unpacked split of
+repeated scalars is in the index, so multiplicity is enforced by the type. -/
+inductive Slot : FieldTy → Type where
+  | scalar {st : ScalarTy} (v : Option (Wrapped (.scalar st))) : Slot (.scalar st)
+  | optional {st : ScalarTy} (v : Wrapped (.optional st)) : Slot (.optional st)
+  | message {sub : Schema} (m : Option (CanonMsg sub)) : Slot (.message sub)
+  | repPacked {st : ScalarTy} (h : st.packable = true) (run : Option (PackedRun st)) :
+      Slot (.repeated (.scalar st))
+  | repUnpacked {st : ScalarTy} (h : st.packable = false) (es : List (UnpackedElem st)) :
+      Slot (.repeated (.scalar st))
+  | repMessage {sub : Schema} (ms : List (CanonMsg sub)) : Slot (.repeated (.message sub))
+
+/-- The list of field values a slot contributes (`[]` for an absent field). -/
+def Slot.vals {ty : FieldTy} : Slot ty → List Val
+  | .scalar none => []
+  | .scalar (some w) => [w.val]
+  | .optional w => [w.val]
+  | .message none => []
+  | .message (some m) => [.message m.val]
+  | .repPacked _ none => []
+  | .repPacked _ (some run) => [.repeated run.vs]
+  | .repUnpacked _ es => es.map (fun e => .scalar e.v)
+  | .repMessage ms => ms.map (fun m => .message m.val)
+
+/-- Every value a slot contributes is canonical for the slot's field type. -/
+theorem Slot.vals_canon {ty : FieldTy} (slot : Slot ty) :
+    ∀ v ∈ Slot.vals slot, canonField ty v = true := by
+  cases slot with
+  | scalar w =>
+      cases w with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some w => intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
+  | optional w =>
+      intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
+  | message m =>
+      cases m with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some m =>
+          intro v hv; simp [Slot.vals] at hv; subst hv
+          unfold canonField
+          exact m.canon
+  | repPacked h run =>
+      cases run with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some run =>
+          intro v hv; simp [Slot.vals] at hv; subst hv
+          unfold canonField canonRep
+          have hne : run.vs.isEmpty = false := by
+            cases hv : run.vs with
+            | nil => exact absurd hv run.nonempty
+            | cons a rest => simp
+          simp only [h, hne, Bool.not_false, Bool.true_and, List.all_eq_true]
+          intro x hx
+          exact run.ok x hx
+  | repUnpacked h es =>
+      intro v hv
+      simp only [Slot.vals, List.mem_map] at hv
+      obtain ⟨e, _, rfl⟩ := hv
+      unfold canonField canonRep
+      simp [h, e.ok]
+  | repMessage ms =>
+      intro v hv
+      simp only [Slot.vals, List.mem_map] at hv
+      obtain ⟨m, _, rfl⟩ := hv
+      unfold canonField canonRep
+      exact m.canon
+
+/-- A slot contributing more than one entry is a multi-occurrence field of the
+schema whose head is that field. -/
+theorem Slot.isMulti_of_length {ty : FieldTy} {n : Nat} {rest : Schema} (slot : Slot ty)
+    (hlen : 1 < (Slot.vals slot).length) :
+    isMultiField ((n, ty) :: rest) n = true := by
+  cases slot with
+  | scalar w => cases w <;> simp [Slot.vals] at hlen
+  | optional w => simp [Slot.vals] at hlen
+  | message m => cases m <;> simp [Slot.vals] at hlen
+  | repPacked h run => cases run <;> simp [Slot.vals] at hlen
+  | repUnpacked h es =>
+      simp only [Slot.vals, List.length_map] at hlen
+      simp [isMultiField, findField_head, FieldTy.isMulti, ElemTy.isMulti, h]
+  | repMessage ms =>
+      simp [isMultiField, findField_head, FieldTy.isMulti, ElemTy.isMulti]
+
+/-! ### `Struct`: a message aligned with its schema -/
+
+/-- A message under construction, indexed by the schema: `cons` takes the slot
+for the first field and recurses into the rest.  The shape of the term already
+fixes the field order and count, the number and type of every field, and its
+multiplicity. -/
+inductive Struct : Schema → Type where
+  | nil : Struct []
+  | cons {n : Nat} {ty : FieldTy} {rest : Schema} :
+      Slot ty → Struct rest → Struct ((n, ty) :: rest)
+
+/-- Assemble the raw message (entries in schema order). -/
+def Struct.toMsg : {s : Schema} → Struct s → Msg
+  | [], .nil => []
+  | (n, _) :: _, .cons slot rest => (Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest
+
+/-- Every entry number of the assembled message is a schema field number. -/
+theorem Struct.mem_toMsg_fst {s : Schema} (x : Struct s) {e : Nat × Val}
+    (h : e ∈ Struct.toMsg x) : e.1 ∈ s.map Prod.fst := by
+  induction x with
+  | nil => simp [Struct.toMsg] at h
+  | cons slot rest ih =>
+      simp only [Struct.toMsg, List.mem_append, List.mem_map] at h
+      rcases h with ⟨v, _, hv⟩ | h
+      · subst hv
+        simp
+      · exact List.mem_cons_of_mem _ (ih h)
+
+/-- **The construction theorem**: for every well-formed schema, the message a
+`Struct` assembles to is canonical. -/
+theorem Struct.toMsg_canon : (s : Schema) → Schema.wf s = true → (x : Struct s) →
+    canonMsgRaw s (Struct.toMsg x) = true
+  | [], _, .nil => by simp [Struct.toMsg, canonMsgRaw, numsOk, sortedOk, fieldsOk]
+  | (n, ty) :: rest, hwf, .cons slot rest' => by
+      obtain ⟨hpos, _hbound, _htywf, hwfRest, hlt⟩ := Schema.wf_cons hwf
+      have ih := Struct.toMsg_canon rest hwfRest rest'
+      simp only [canonMsgRaw, Bool.and_eq_true] at ih
+      obtain ⟨⟨hnumsRest, hsortRest⟩, hfieldsRest⟩ := ih
+      have hmem : ∀ e ∈ Struct.toMsg rest', n < e.1 := by
+        intro e he
+        obtain ⟨p, hp, hpe⟩ := List.mem_map.1 (Struct.mem_toMsg_fst rest' he)
+        rw [← hpe]
+        exact hlt p hp
+      have hfind : findField ((n, ty) :: rest) n = some ty := findField_head n ty rest
+      have hnums : numsOk ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
+        numsOk_append (numsOk_map_same hpos) hnumsRest
+      have hsort : sortedOk ((n, ty) :: rest)
+          ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
+        sortedOk_append
+          (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
+          (by rw [sortedOk_cons_gt (Struct.toMsg rest') hmem]; exact hsortRest)
+          (by
+            intro x hx y hy
+            simp only [List.mem_map] at hx
+            obtain ⟨v, _, rfl⟩ := hx
+            exact hmem y hy)
+      have hfields : fieldsOk ((n, ty) :: rest)
+          ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
+        fieldsOk_append
+          (fieldsOk_map_same hfind (Slot.vals_canon slot))
+          (by
+            rw [fieldsOk_cons_gt (Struct.toMsg rest') hmem]
+            exact hfieldsRest)
+      simp only [canonMsgRaw, Struct.toMsg, hnums, hsort, hfields, Bool.and_self]
+
+/-- Certified message for a raw schema (the form nested messages use). -/
+def Struct.toCanonMsg (s : Schema) (h : Schema.wf s = true) (x : Struct s) : CanonMsg s :=
+  ⟨Struct.toMsg x, Struct.toMsg_canon s h x⟩
+
+/-- **Build a canonical message**: the schema is a `CanonicalSchema`, so its
+well-formedness proof is already in hand and the caller supplies only data. -/
+def build (s : CanonicalSchema) (x : Struct s.fields) : CanonicalMsg s :=
+  ⟨Struct.toMsg x, Struct.toMsg_canon s.fields s.wf x⟩
+
+/-! ### Host scalar values -/
+
+/-- The Lean type a user naturally holds for each scalar type. -/
+def Host : ScalarTy → Type
+  | .int32 => Int32
+  | .int64 => Int64
+  | .uint32 => UInt32
+  | .uint64 => UInt64
+  | .sint32 => Int32
+  | .sint64 => Int64
+  | .fixed32 => UInt32
+  | .fixed64 => UInt64
+  | .sfixed32 => UInt32
+  | .sfixed64 => UInt64
+  | .bool => Bool
+  | .enum => Int32
+  | .string => String
+  | .bytes => Bytes
+  | .uvarint => Nat
+
+/-- Sign-extended 64-bit two's-complement pattern (used by `int32`, `int64`,
+`enum`). -/
+def signExt64 (i : Int) : Nat :=
+  if i < 0 then (i + 2 ^ 64).toNat else i.toNat
+
+/-- Zigzag encoding (used by `sint32`, `sint64`). -/
+def zigzag (i : Int) : Nat :=
+  if i < 0 then (-2 * i - 1).toNat else (2 * i).toNat
+
+/-- Encode a host scalar value to the model's scalar representation. -/
+def Host.encode : (st : ScalarTy) → Host st → SVal
+  | .int32, x => .n (signExt64 x.toInt)
+  | .int64, x => .n (signExt64 x.toInt)
+  | .uint32, x => .n x.toNat
+  | .uint64, x => .n x.toNat
+  | .sint32, x => .n (zigzag x.toInt)
+  | .sint64, x => .n (zigzag x.toInt)
+  | .fixed32, x => .n x.toNat
+  | .fixed64, x => .n x.toNat
+  | .sfixed32, x => .n x.toNat
+  | .sfixed64, x => .n x.toNat
+  | .bool, b => .n (match (b : Bool) with | true => 1 | false => 0)
+  | .enum, x => .n (signExt64 x.toInt)
+  | .string, s => .s s.toUTF8
+  | .bytes, b => .s b
+  | .uvarint, n => .n n
+
+private theorem int32_lo (x : Int32) : -2 ^ 31 ≤ x.toInt := by
+  have h := BitVec.le_toInt (w := 32) x.toBitVec
+  simpa using h
+
+private theorem int64_lo (x : Int64) : -2 ^ 63 ≤ x.toInt := by
+  have h := BitVec.le_toInt (w := 64) x.toBitVec
+  simpa using h
+
+/-- Every host scalar encodes to a value that is `SVal.ok`. -/
+theorem Host.encode_ok : (st : ScalarTy) → (x : Host st) → SVal.ok st (Host.encode st x) = true
+  | .int32, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      have hlo := int32_lo x
+      have hlt := x.toInt_lt
+      unfold signExt64
+      split <;> simp_all <;> omega
+  | .int64, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      have hlo := int64_lo x
+      have hlt := x.toInt_lt
+      unfold signExt64
+      split <;> simp_all <;> omega
+  | .uint32, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact UInt32.toNat_lt x
+  | .uint64, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact UInt64.toNat_lt x
+  | .sint32, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      have hlo := int32_lo x
+      have hlt := x.toInt_lt
+      unfold zigzag
+      split <;> simp_all <;> omega
+  | .sint64, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      have hlo := int64_lo x
+      have hlt := x.toInt_lt
+      unfold zigzag
+      split <;> simp_all <;> omega
+  | .fixed32, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact ⟨UInt32.toNat_lt x, UInt32.toNat_lt x⟩
+  | .fixed64, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact ⟨UInt64.toNat_lt x, UInt64.toNat_lt x⟩
+  | .sfixed32, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact ⟨UInt32.toNat_lt x, UInt32.toNat_lt x⟩
+  | .sfixed64, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      exact ⟨UInt64.toNat_lt x, UInt64.toNat_lt x⟩
+  | .bool, b => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      cases (b : Bool) <;> simp
+  | .enum, x => by
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+      have hlo := int32_lo x
+      have hlt := x.toInt_lt
+      unfold signExt64
+      split <;> simp_all <;> omega
+  | .string, s => by
+      simp [Host.encode, SVal.ok, ScalarTy.cls, utf8Valid_ofString s]
+  | .bytes, b => by
+      simp [Host.encode, SVal.ok, ScalarTy.cls]
+  | .uvarint, n => by
+      simp [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
+
+/-! ### User-facing slot constructors -/
+
+namespace Slot
+
+/-- Plain scalar slot from a host value: the proto3 default is omitted. -/
+def ofHost {st : ScalarTy} (x : Host st) : Slot (.scalar st) :=
+  let sv := Host.encode st x
+  if h : SVal.isDefault sv = true then .scalar none
+  else
+    .scalar (some ⟨.scalar sv, by
+      have hok : SVal.ok st sv = true := Host.encode_ok st x
+      have hne : SVal.isDefault sv = false := by
+        cases hd : SVal.isDefault sv <;> simp_all
+      unfold canonField
+      simp [hok, hne]⟩)
+
+def string (s : String) : Slot (.scalar .string) := ofHost (st := .string) s
+def bytes (b : Bytes) : Slot (.scalar .bytes) := ofHost (st := .bytes) b
+def bool (b : Bool) : Slot (.scalar .bool) := ofHost (st := .bool) b
+def uint32 (n : UInt32) : Slot (.scalar .uint32) := ofHost (st := .uint32) n
+def uint64 (n : UInt64) : Slot (.scalar .uint64) := ofHost (st := .uint64) n
+def int32 (n : Int32) : Slot (.scalar .int32) := ofHost (st := .int32) n
+def int64 (n : Int64) : Slot (.scalar .int64) := ofHost (st := .int64) n
+def sint32 (n : Int32) : Slot (.scalar .sint32) := ofHost (st := .sint32) n
+def sint64 (n : Int64) : Slot (.scalar .sint64) := ofHost (st := .sint64) n
+def fixed32 (n : UInt32) : Slot (.scalar .fixed32) := ofHost (st := .fixed32) n
+def fixed64 (n : UInt64) : Slot (.scalar .fixed64) := ofHost (st := .fixed64) n
+def sfixed32 (n : UInt32) : Slot (.scalar .sfixed32) := ofHost (st := .sfixed32) n
+def sfixed64 (n : UInt64) : Slot (.scalar .sfixed64) := ofHost (st := .sfixed64) n
+def enum (n : Int32) : Slot (.scalar .enum) := ofHost (st := .enum) n
+def uvarint (n : Nat) : Slot (.scalar .uvarint) := ofHost (st := .uvarint) n
+
+/-- An absent plain scalar field. -/
+def absent {st : ScalarTy} : Slot (.scalar st) := .scalar none
+
+/-- `optional` scalar slot: the value is always present, defaults included. -/
+def opt {st : ScalarTy} (x : Host st) : Slot (.optional st) :=
+  .optional ⟨.scalar (Host.encode st x), by
+    simp only [canonField]
+    exact Host.encode_ok st x⟩
+
+/-- A nested message slot. -/
+def msg {sub : Schema} (m : CanonMsg sub) : Slot (.message sub) := .message (some m)
+
+/-- An absent nested message. -/
+def absentMsg {sub : Schema} : Slot (.message sub) := .message none
+
+/-- A packed repeated scalar slot (empty list = absent). -/
+def ofPacked {st : ScalarTy} (h : st.packable = true) (xs : List (Host st)) :
+    Slot (.repeated (.scalar st)) :=
+  match xs with
+  | [] => .repPacked h none
+  | x :: rest =>
+      .repPacked h (some ⟨(x :: rest).map (Host.encode st), by simp, by
+        intro v hv
+        simp only [List.mem_map] at hv
+        obtain ⟨y, _, rfl⟩ := hv
+        exact Host.encode_ok st y⟩)
+
+/-- An unpacked repeated scalar slot (one entry per element). -/
+def ofUnpacked {st : ScalarTy} (h : st.packable = false) (xs : List (Host st)) :
+    Slot (.repeated (.scalar st)) :=
+  .repUnpacked h (xs.map fun x => ⟨Host.encode st x, Host.encode_ok st x⟩)
+
+def repUint32 (xs : List UInt32) : Slot (.repeated (.scalar .uint32)) := ofPacked rfl xs
+def repUint64 (xs : List UInt64) : Slot (.repeated (.scalar .uint64)) := ofPacked rfl xs
+def repInt32 (xs : List Int32) : Slot (.repeated (.scalar .int32)) := ofPacked rfl xs
+def repInt64 (xs : List Int64) : Slot (.repeated (.scalar .int64)) := ofPacked rfl xs
+def repSint32 (xs : List Int32) : Slot (.repeated (.scalar .sint32)) := ofPacked rfl xs
+def repSint64 (xs : List Int64) : Slot (.repeated (.scalar .sint64)) := ofPacked rfl xs
+def repFixed32 (xs : List UInt32) : Slot (.repeated (.scalar .fixed32)) := ofPacked rfl xs
+def repFixed64 (xs : List UInt64) : Slot (.repeated (.scalar .fixed64)) := ofPacked rfl xs
+def repSfixed32 (xs : List UInt32) : Slot (.repeated (.scalar .sfixed32)) := ofPacked rfl xs
+def repSfixed64 (xs : List UInt64) : Slot (.repeated (.scalar .sfixed64)) := ofPacked rfl xs
+def repBool (xs : List Bool) : Slot (.repeated (.scalar .bool)) := ofPacked rfl xs
+def repEnum (xs : List Int32) : Slot (.repeated (.scalar .enum)) := ofPacked rfl xs
+def repUvarint (xs : List Nat) : Slot (.repeated (.scalar .uvarint)) := ofPacked rfl xs
+def repString (xs : List String) : Slot (.repeated (.scalar .string)) := ofUnpacked rfl xs
+def repBytes (xs : List Bytes) : Slot (.repeated (.scalar .bytes)) := ofUnpacked rfl xs
+
+/-- A repeated nested-message slot (one entry per element). -/
+def ofMessages {sub : Schema} (ms : List (CanonMsg sub)) : Slot (.repeated (.message sub)) :=
+  .repMessage ms
+
+end Slot
 
 end CanonicalProto

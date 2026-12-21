@@ -1,6 +1,11 @@
-import CanonicalProtobuf.Proofs
+import CanonicalProtobuf.Wire
+import CanonicalProtobuf.Model
+import CanonicalProtobuf.Equality
+import CanonicalProtobuf.Encode
+import CanonicalProtobuf.Decode
+import CanonicalProtobuf.PayloadProofs
+import CanonicalProtobuf.DecoderProofs
 import CanonicalProtobuf.Bijection
-import CanonicalProtobuf.SchemaSource
 import CanonicalProtobuf.Build
+import CanonicalProtobuf.SchemaSource
 import CanonicalProtobuf.SchemaMacro
-import CanonicalProtobuf.Examples

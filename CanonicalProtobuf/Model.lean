@@ -97,41 +97,21 @@ def ScalarTy.inRange (st : ScalarTy) (n : Nat) : Bool :=
 
 /-! ### UTF-8 validation
 
-Strings are stored as their UTF-8 bytes; canonicity demands a well-formed
-UTF-8 sequence (rejecting overlong forms and surrogates).  Only the decidable
-predicate matters for the bijection. -/
+Strings are stored as their UTF-8 bytes; canonicity demands a well-formed UTF-8
+sequence.  The decision is delegated to Lean's own validator
+(`ByteArray.validateUTF8`), so no UTF-8 rules are re-implemented here. -/
 
-def byteIn (lo hi : Nat) (x : UInt8) : Bool :=
-  decide (lo ≤ x.toNat) && decide (x.toNat ≤ hi)
+/-- Whether a byte string is valid UTF-8 (Lean core's decision procedure). -/
+def utf8Valid (b : Bytes) : Bool := b.validateUTF8
 
-def utf8Valid : Bytes → Bool
-  | [] => true
-  | x :: xs =>
-      let c := x.toNat
-      if c < 0x80 then utf8Valid xs
-      else if c < 0xC2 then false
-      else if c < 0xE0 then
-        match xs with
-        | y :: ys => byteIn 0x80 0xBF y && utf8Valid ys
-        | [] => false
-      else if c < 0xF0 then
-        match xs with
-        | y :: z :: zs =>
-            (if c = 0xE0 then byteIn 0xA0 0xBF y
-             else if c = 0xED then byteIn 0x80 0x9F y
-             else byteIn 0x80 0xBF y) &&
-            byteIn 0x80 0xBF z && utf8Valid zs
-        | _ => false
-      else if c < 0xF5 then
-        match xs with
-        | y :: z :: w :: ws =>
-            (if c = 0xF0 then byteIn 0x90 0xBF y
-             else if c = 0xF4 then byteIn 0x80 0x8F y
-             else byteIn 0x80 0xBF y) &&
-            byteIn 0x80 0xBF z && byteIn 0x80 0xBF w && utf8Valid ws
-        | _ => false
-      else false
-termination_by b => b.length
+theorem utf8Valid_eq_true_iff {b : Bytes} : utf8Valid b = true ↔ b.IsValidUTF8 :=
+  ByteArray.validateUTF8_eq_true_iff
+
+/-- A `String`'s own UTF-8 encoding is valid: it is `String`'s built-in
+well-formedness invariant. -/
+theorem utf8Valid_ofString (s : String) : utf8Valid s.toUTF8 = true := by
+  rw [utf8Valid, ByteArray.validateUTF8_eq_true_iff, String.toUTF8_eq_toByteArray]
+  exact s.isValidUTF8
 
 /-! ### Values and schemas -/
 
@@ -221,52 +201,16 @@ structure CanonicalSchema where
   fields : Schema
   wf : Schema.wf fields = true
 
-instance : Coe CanonicalSchema Schema := ⟨CanonicalSchema.fields⟩
-
-/-- The empty schema is canonical. -/
-def CanonicalSchema.empty : CanonicalSchema := ⟨[], rfl⟩
-
-/-- Forget the well-formedness proof. -/
-def CanonicalSchema.toSchema (s : CanonicalSchema) : Schema := s.fields
-
-/-- A field found in a well-formed schema has a positive field number. -/
-theorem findField_pos_of_wf : ∀ (s : Schema), Schema.wf s = true →
-    ∀ (num : Nat) (ty : FieldTy), findField s num = some ty → 1 ≤ num := by
-  intro s
-  induction s with
-  | nil =>
-      intro _ num ty h
-      simp [findField] at h
-  | cons p rest ih =>
-      obtain ⟨m, t⟩ := p
-      intro hw num ty h
-      have hw' := hw
-      simp only [Schema.wf, Bool.and_eq_true, decide_eq_true_eq] at hw'
-      obtain ⟨⟨⟨⟨hm, _⟩, _⟩, _⟩, hrest⟩ := hw'
-      by_cases hmn : (m == num) = true
-      · have hmeq : m = num := beq_iff_eq.mp hmn
-        rw [← hmeq]
-        exact hm
-      · have hfind : findField rest num = some ty := by
-          simpa [findField, List.find?, hmn] using h
-        exact ih hrest num ty hfind
-
-mutual
-/-- Structural equality on values (hand-written because the types are nested). -/
-def valBeq : Val → Val → Bool
-  | .scalar a, .scalar b => a == b
-  | .message a, .message b => msgBeq a b
-  | .repeated a, .repeated b =>
-      a.length == b.length && (a.zip b).all (fun p => p.1 == p.2)
-  | _, _ => false
-def msgBeq : Msg → Msg → Bool
-  | [], [] => true
-  | (n1, v1) :: r1, (n2, v2) :: r2 => n1 == n2 && valBeq v1 v2 && msgBeq r1 r2
-  | _, _ => false
-end
-
-instance : BEq Val := ⟨valBeq⟩
-instance : BEq Msg := ⟨msgBeq⟩
+/-- Components of a well-formed schema: the head field is positive, bounded,
+well-formed, the tail is well-formed, and the head number is smaller than every
+later field number. -/
+theorem Schema.wf_cons {num : Nat} {ty : FieldTy} {rest : Schema}
+    (h : Schema.wf ((num, ty) :: rest) = true) :
+    1 ≤ num ∧ num < 2 ^ 29 ∧ FieldTy.wf ty = true ∧ Schema.wf rest = true ∧
+      ∀ p ∈ rest, num < p.1 := by
+  simp only [Schema.wf, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨hpos, hbound⟩, hlt⟩, hty⟩, hrest⟩ := h
+  exact ⟨hpos, hbound, hty, hrest, fun p hp => hlt p hp⟩
 
 /-- `isMulti` of the field with the given number (false if unknown). -/
 def isMultiField (s : Schema) (num : Nat) : Bool :=
@@ -340,13 +284,14 @@ end
 /-- A canonical message of a canonical schema. -/
 def canonMsg (s : CanonicalSchema) : Msg → Bool := canonMsgRaw s.fields
 
-/-- Ordering invariant used by the decoder: each entry's field number is
-strictly greater than `last`, or equal to it when the field is a repeated
-(multi-occurrence) field. -/
-def orderOk (s : Schema) (last : Nat) : Msg → Bool
-  | [] => true
-  | (num, _) :: rest =>
-      (decide (last < num) || (decide (last = num) && isMultiField s num)) &&
-      orderOk s num rest
+/-- A message together with a proof that it is canonical for a raw schema.
+This is the form nested messages need, since `FieldTy.message` stores a raw
+`Schema`. -/
+structure CanonMsg (s : Schema) where
+  val : Msg
+  canon : canonMsgRaw s val = true
+
+/-- A canonical message of a canonical schema: the `CanonMsg` of its fields. -/
+abbrev CanonicalMsg (s : CanonicalSchema) := CanonMsg s.fields
 
 end CanonicalProto

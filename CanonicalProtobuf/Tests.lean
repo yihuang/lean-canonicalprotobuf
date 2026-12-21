@@ -1,31 +1,37 @@
 /-
-  Canonical Protobuf: executable examples.
+  Canonical Protobuf: executable tests.
 
   Each `#eval check` is evaluated by the compiler during `lake build`; a failing
   check aborts the build, so building the project doubles as a test suite for
-  the encoder, the strict decoder, the canonicity predicate and the schema
-  well-formedness proofs.
+  the encoder, the strict decoder, the canonicity predicate, the schema
+  well-formedness proofs, and the construction API.
+
+  This module is deliberately not imported by `CanonicalProtobuf`: importing the
+  library should neither pollute the namespace with fixtures nor run `#eval`
+  checks.  It is built as part of the `CanonicalProtobuf` library target (see
+  `lakefile.toml`).
 -/
-import CanonicalProtobuf.Proofs
+import CanonicalProtobuf.Bijection
+import CanonicalProtobuf.Equality
+import CanonicalProtobuf.Build
 import CanonicalProtobuf.SchemaMacro
+import CanonicalProtobuf.Wire
 
 namespace CanonicalProto
 
-/- Build-time assertion: throws (failing the build) when `b` is false. -/
-def check (name : String) (b : Bool) : IO Unit :=
+/-- Build-time assertion: throws (failing the build) when `b` is false. -/
+private def check (name : String) (b : Bool) : IO Unit :=
   if b then IO.println s!"ok: {name}"
   else throw (IO.userError s!"FAILED: {name}")
 
-def bytes (xs : List Nat) : Bytes := xs.map (fun n => UInt8.ofNat n)
-
 /- Round-trip check: decoding the canonical encoding recovers the value. -/
-def roundtrip (s : CanonicalSchema) (m : Msg) : Bool :=
+private def roundtrip (s : CanonicalSchema) (m : Msg) : Bool :=
   match decodeBodyCanon s (encodeMsg s m) with
   | some m' => msgBeq m m'
   | none => false
 
 /- Strictness check: the decoder rejects `b` outright. -/
-def rejected (s : CanonicalSchema) (b : Bytes) : Bool := (decodeBodyCanon s b).isNone
+private def rejected (s : CanonicalSchema) (b : Bytes) : Bool := (decodeBodyCanon s b).isNone
 
 /-! ### A schema and an example message
 
@@ -224,7 +230,7 @@ def wrapSchema (s : CanonicalSchema) : CanonicalSchema := schema% "
 #eval check "schema source: external schema round-trips through the encoder"
   (roundtrip peopleFromSource [(1, .message [(1, .scalar (.s al)), (2, .scalar (.n 42))])])
 
-def parseError? (src : String) : Option String :=
+private def parseError? (src : String) : Option String :=
   match parseSchema src with
   | .error e => some e
   | .ok _ => none
@@ -243,5 +249,68 @@ def parseError? (src : String) : Option String :=
   ((parseError? "syntax = \"proto2\"; message A { optional int32 x = 1; }").isSome)
 #eval check "schema source: multiple messages require parseMessage"
   ((parseError? "message A { int32 x = 1; } message B { int32 y = 1; }").isSome)
+
+
+/-! ### Correct-by-construction building (`Build.lean`)
+
+`build` turns data into a `CanonicalMsg` with no proof obligation: the `Struct`
+is indexed by the schema, the `Slot` smart constructors take host values
+(`String`, `Int32`, `UInt32`, `Bool`, ...), and proto3 defaults become absence
+by construction. -/
+
+def person1Built : Struct personSchema.fields :=
+  .cons (.string "Al")
+  (.cons (.int32 42)
+  (.cons (.repUint32 [1, 300])
+  (.cons .absent
+  (.cons .absentMsg
+  (.cons (.repString ["x", "y"])
+   .nil)))))
+
+#eval check "builder: assembled message is the hand-written one"
+  (Struct.toMsg person1Built == person1)
+#eval check "builder: encoding matches the expected bytes"
+  (encode personSchema (build personSchema person1Built) == person1Bytes)
+#eval check "builder: built message round-trips"
+  (((decode personSchema (encode personSchema (build personSchema person1Built)))).map CanonMsg.val
+    == some person1)
+
+def friendBuilt : CanonMsg friendSchema.fields :=
+  build friendSchema (.cons (.string "Bo") (.cons (.int32 7) .nil))
+
+def bobBuilt : CanonicalMsg personSchema :=
+  build personSchema (.cons (.string "Bob") (.cons .absent (.cons (.repUint32 [])
+    (.cons .absent (.cons (.msg friendBuilt) (.cons (.repString []) .nil))))))
+
+#eval check "builder: nested message encodes"
+  (encode personSchema bobBuilt ==
+    bytes [0x0a, 0x03, 0x42, 0x6f, 0x62, 0x2a, 0x06, 0x0a, 0x02, 0x42, 0x6f, 0x10, 0x07])
+
+#eval check "builder: uint32 default is omitted"
+  (Struct.toMsg (.cons (.uint32 0) .nil : Struct [(1, .scalar .uint32)]) == [])
+#eval check "builder: bool default is omitted"
+  (Struct.toMsg (.cons (.bool false) .nil : Struct [(1, .scalar .bool)]) == [])
+#eval check "builder: empty string is omitted"
+  (Struct.toMsg (.cons (.string "") .nil : Struct [(1, .scalar .string)]) == [])
+#eval check "builder: non-ASCII string is UTF-8"
+  (encodeMsg stringSchema
+      (Struct.toMsg (.cons (.string "中") .nil : Struct [(1, .scalar .string)]))
+    == bytes [0x0a, 0x03, 0xe4, 0xb8, 0xad])
+#eval check "builder: optional zero is still present"
+  (encodeMsg optInt32
+      (Struct.toMsg (.cons (.opt (0 : Int32)) .nil : Struct [(1, .optional .int32)]))
+    == bytes [0x08, 0x00])
+#eval check "builder: int32 -1 sign-extends to the ten-byte varint"
+  (encodeMsg int32Schema
+      (Struct.toMsg (.cons (.int32 (-1)) .nil : Struct [(1, .scalar .int32)]))
+    == minInt32Bytes)
+#eval check "builder: sint32 zigzags -1 to 1"
+  (encodeMsg sint32Schema
+      (Struct.toMsg (.cons (.sint32 (-1)) .nil : Struct [(1, .scalar .sint32)]))
+    == bytes [0x08, 0x01])
+#eval check "builder: sint32 zigzags 150 to 300"
+  (encodeMsg sint32Schema
+      (Struct.toMsg (.cons (.sint32 150) .nil : Struct [(1, .scalar .sint32)]))
+    == bytes [0x08, 0xac, 0x02])
 
 end CanonicalProto

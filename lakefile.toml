@@ -3,3 +3,4 @@ defaultTargets = ["CanonicalProtobuf"]
 
 [[lean_lib]]
 name = "CanonicalProtobuf"
+globs = ["CanonicalProtobuf", "CanonicalProtobuf.+"]

@@ -1,10 +1,14 @@
 /-
   Canonical Protobuf: wire primitives.
 
-  A byte string is `List UInt8`.  This file defines the *canonical* forms of the
-  concrete wire encodings used by proto3 (minimal varints, 32/64-bit
-  little-endian, length prefixes), together with their inverses and the two
-  facts that matter for a bijection:
+  The public byte string type is `Bytes = ByteArray`.  The wire engine itself
+  works on its list view `ByteList = List UInt8`, which is what the proofs
+  induct over; the conversion lemmas `toBytes_toByteList` /
+  `toByteList_toBytes` are the only bridge between the two.
+
+  This file defines the *canonical* forms of the concrete wire encodings used
+  by proto3 (minimal varints, 32/64-bit little-endian, length prefixes),
+  together with their inverses and the two facts that matter for a bijection:
 
   * `decode (encode x ++ rest) = some (x, rest)`: decoding inverts encoding
     even in the presence of following data;
@@ -15,14 +19,49 @@ import Std
 
 namespace CanonicalProto
 
-/-- A byte string. -/
-abbrev Bytes := List UInt8
+/-- A public byte string: Lean's `ByteArray`. -/
+abbrev Bytes := ByteArray
+
+/-- Pretty-print a byte string the way a `List UInt8` would print. -/
+instance : Repr Bytes where
+  reprPrec b _ := repr b.data.toList
+
+/-- A public byte string built from a list of byte values. -/
+def bytes (xs : List Nat) : Bytes := (xs.map (fun n => UInt8.ofNat n)).toByteArray
+
+/-- The internal byte view the wire engine and its proofs work on. -/
+abbrev ByteList := List UInt8
+
+/-! ### Converting between the public and internal byte views -/
+
+/-- The list view of a public byte string. -/
+def Bytes.toByteList (b : Bytes) : ByteList := b.data.toList
+
+/-- The public view of an internal byte list. -/
+def ByteList.toBytes (l : ByteList) : Bytes := l.toByteArray
+
+@[simp] theorem toBytes_toByteList (l : ByteList) : l.toBytes.toByteList = l := by
+  show l.toByteArray.data.toList = l
+  exact List.toList_data_toByteArray
+
+@[simp] theorem toByteList_toBytes (b : Bytes) : b.toByteList.toBytes = b := by
+  apply ByteArray.ext
+  show b.data.toList.toByteArray.data = b.data
+  rw [List.data_toByteArray, Array.toArray_toList]
+
+@[simp] theorem toByteList_length (b : Bytes) : b.toByteList.length = b.size := by
+  show b.data.toList.length = b.size
+  rw [Array.length_toList]
+  rfl
+
+@[simp] theorem toBytes_size (l : ByteList) : l.toBytes.size = l.length :=
+  List.size_toByteArray
 
 /-! ### Varints (base 128, little endian, minimal) -/
 
 /-- Encode `n` in at most `fuel` seven-bit groups.  For `n < 128 ^ fuel` this
 is the minimal (canonical) LEB128 encoding of `n`. -/
-def varintEncodeAux : Nat → Nat → Bytes
+def varintEncodeAux : Nat → Nat → ByteList
   | 0, _ => []
   | fuel + 1, n =>
       if n < 128 then [UInt8.ofNat n]
@@ -31,7 +70,7 @@ def varintEncodeAux : Nat → Nat → Bytes
 /-- Canonical varint encoding: exact (non-truncating) for *every* `n`, since
 `n < 128 ^ (n+1)` and the encoder is given `n+1` groups.  (For all 64-bit
 values this uses at most ten groups, as the wire format requires.) -/
-def varintEncode (n : Nat) : Bytes := varintEncodeAux (n + 1) n
+def varintEncode (n : Nat) : ByteList := varintEncodeAux (n + 1) n
 
 theorem varintEncode_fuel (n : Nat) : n < 128 ^ (n + 1) := by
   have h1 : n < 128 ^ n := Nat.lt_pow_self (by decide : 1 < 128)
@@ -41,7 +80,7 @@ theorem varintEncode_fuel (n : Nat) : n < 128 ^ (n + 1) := by
 
 /-- Read one varint, accumulating its 7-bit groups.  No length restriction is
 imposed here; canonicity is enforced by `varintDecode`. -/
-def varintRead (shift acc : Nat) : Bytes → Option (Nat × Bytes)
+def varintRead (shift acc : Nat) : ByteList → Option (Nat × ByteList)
   | [] => none
   | x :: xs =>
       if x.toNat < 128 then some (acc + x.toNat * 2 ^ shift, xs)
@@ -50,12 +89,12 @@ def varintRead (shift acc : Nat) : Bytes → Option (Nat × Bytes)
 /-- Read a varint and *reject anything that is not the minimal encoding*.
 The check `varintEncode v ++ rest = b` simultaneously rules out overlong
 encodings and values that do not fit the wire's ten-group budget. -/
-def varintDecode (b : Bytes) : Option (Nat × Bytes) :=
+def varintDecode (b : ByteList) : Option (Nat × ByteList) :=
   match varintRead 0 0 b with
   | some (v, rest) => if varintEncode v ++ rest = b then some (v, rest) else none
   | none => none
 
-theorem varintRead_lt {shift acc : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
+theorem varintRead_lt {shift acc : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
     (h : varintRead shift acc b = some (v, rest)) : rest.length < b.length := by
   induction b generalizing shift acc v rest with
   | nil => simp [varintRead] at h
@@ -138,7 +177,7 @@ theorem varintRead_encodeAux : ∀ fuel n shift acc rest,
             rw [varint_step_arith]
 
 /-- Roundtrip: the decoder recovers the value and the untouched suffix. -/
-theorem varintDecode_encode (n : Nat) (rest : Bytes) :
+theorem varintDecode_encode (n : Nat) (rest : ByteList) :
     varintDecode (varintEncode n ++ rest) = some (n, rest) := by
   unfold varintDecode varintEncode
   rw [varintRead_encodeAux (n + 1) n 0 0 rest (by omega) (varintEncode_fuel n)]
@@ -146,7 +185,7 @@ theorem varintDecode_encode (n : Nat) (rest : Bytes) :
 
 /-- Soundness of the varint decoder: the bytes consumed are exactly the
 canonical encoding of the value. -/
-theorem varintDecode_sound {b : Bytes} {v : Nat} {rest : Bytes}
+theorem varintDecode_sound {b : ByteList} {v : Nat} {rest : ByteList}
     (h : varintDecode b = some (v, rest)) : varintEncode v ++ rest = b := by
   unfold varintDecode at h
   match hread : varintRead 0 0 b with
@@ -163,7 +202,7 @@ theorem varintDecode_sound {b : Bytes} {v : Nat} {rest : Bytes}
       · rw [if_neg hc] at h
         simp at h
 
-theorem varintDecode_lt {b : Bytes} {v : Nat} {rest : Bytes}
+theorem varintDecode_lt {b : ByteList} {v : Nat} {rest : ByteList}
     (h : varintDecode b = some (v, rest)) : rest.length < b.length := by
   unfold varintDecode at h
   match hread : varintRead 0 0 b with
@@ -181,19 +220,19 @@ theorem varintDecode_lt {b : Bytes} {v : Nat} {rest : Bytes}
         simp at h
 
 /-- The decoder consumes at least one byte. -/
-theorem varintDecode_cons {b : Bytes} {v : Nat} {rest : Bytes}
+theorem varintDecode_cons {b : ByteList} {v : Nat} {rest : ByteList}
     (h : varintDecode b = some (v, rest)) (hb : 0 < b.length) : rest.length < b.length :=
   varintDecode_lt h
 
 /-! ### Fixed-width little-endian integers -/
 
 /-- Write the low `k` bytes of `n`, least significant first. -/
-def leBytes : Nat → Nat → Bytes
+def leBytes : Nat → Nat → ByteList
   | 0, _ => []
   | k + 1, n => UInt8.ofNat (n % 256) :: leBytes k (n / 256)
 
 /-- Read exactly `k` little-endian bytes. -/
-def leRead : Nat → Bytes → Option (Nat × Bytes)
+def leRead : Nat → ByteList → Option (Nat × ByteList)
   | 0, b => some (0, b)
   | k + 1, [] => none
   | k + 1, x :: xs =>
@@ -206,7 +245,7 @@ theorem leBytes_nonempty {k n : Nat} (h : 0 < k) : 0 < (leBytes k n).length := b
   | zero => omega
   | succ k => simp [leBytes]
 
-theorem leRead_leBytes : ∀ k (n : Nat) (rest : Bytes), n < 256 ^ k →
+theorem leRead_leBytes : ∀ k (n : Nat) (rest : ByteList), n < 256 ^ k →
     leRead k (leBytes k n ++ rest) = some (n, rest) := by
   intro k
   induction k with
@@ -233,7 +272,7 @@ theorem leRead_leBytes : ∀ k (n : Nat) (rest : Bytes), n < 256 ^ k →
       · trivial
 
 /-- Soundness of fixed-width reads: the parsed prefix is exactly `k` bytes. -/
-theorem leRead_sound {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
+theorem leRead_sound {k : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
     (h : leRead k b = some (v, rest)) : b.length = k + rest.length := by
   induction k generalizing b v rest with
   | zero =>
@@ -255,7 +294,7 @@ theorem leRead_sound {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
             omega
 
 /-- Soundness with value: the parsed prefix re-encodes to exactly itself. -/
-theorem leRead_bytes {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
+theorem leRead_bytes {k : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
     (h : leRead k b = some (v, rest)) : leBytes k v ++ rest = b := by
   induction k generalizing b v rest with
   | zero =>
@@ -283,7 +322,7 @@ theorem leRead_bytes {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
               omega
             rw [hmod, hdiv, UInt8.ofNat_toNat, hrec]
 
-theorem leRead_length_le {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
+theorem leRead_length_le {k : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
     (h : leRead k b = some (v, rest)) : rest.length < b.length ∨ k = 0 := by
   have := leRead_sound h
   by_cases hk : k = 0
@@ -293,15 +332,15 @@ theorem leRead_length_le {k : Nat} {b : Bytes} {v : Nat} {rest : Bytes}
 /-! ### Length-delimited splitting -/
 
 /-- Split off a prefix of length `n`, failing if the input is too short. -/
-def split (n : Nat) (b : Bytes) : Option (Bytes × Bytes) :=
+def split (n : Nat) (b : ByteList) : Option (ByteList × ByteList) :=
   if n ≤ b.length then some (b.take n, b.drop n) else none
 
-theorem split_of_length (l₁ l₂ : Bytes) : split l₁.length (l₁ ++ l₂) = some (l₁, l₂) := by
+theorem split_of_length (l₁ l₂ : ByteList) : split l₁.length (l₁ ++ l₂) = some (l₁, l₂) := by
   unfold split
   rw [if_pos (by simp)]
   rw [List.take_left, List.drop_left]
 
-theorem split_sound {n : Nat} {b : Bytes} {pre post : Bytes}
+theorem split_sound {n : Nat} {b : ByteList} {pre post : ByteList}
     (h : split n b = some (pre, post)) : pre ++ post = b ∧ pre.length = n := by
   unfold split at h
   split at h
