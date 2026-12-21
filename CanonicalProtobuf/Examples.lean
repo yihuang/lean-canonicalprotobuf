@@ -6,6 +6,7 @@
   the encoder, the strict decoder and the canonicity predicate.
 -/
 import CanonicalProtobuf.Proofs
+import CanonicalProtobuf.SchemaMacro
 
 namespace CanonicalProto
 
@@ -139,5 +140,73 @@ def tagSchema : Schema := [(1, .repeated (.scalar .string))]
   ((decodeBodyCanon tagSchema (bytes [0x0a, 0x00])).isSome)
 #eval check "repeated string is canonical"
   (canonMsg tagSchema [(1, .scalar (.s al))])
+
+/-! ### Schema source syntax -/
+
+def personSource : Schema := schema% Person "
+  message Friend { string name = 1; int32 id = 2; }
+  message Person {
+    string          name   = 1;
+    int32           id     = 2;
+    repeated uint32 scores = 3;
+    string          email  = 4;
+    Friend          friend = 5;
+    repeated string tags   = 6;
+  }
+"
+
+#eval check "schema source: multi-message root selection"
+  (personSource == personSchema)
+#eval check "schema source: parsed schema encodes person"
+  (encodeMsg personSource person1 == person1Bytes)
+#eval check "schema source: single message with optional"
+  ((schema% "message M { optional int32 age = 1; }" : Schema) == optInt32)
+#eval check "schema source: fields are sorted by number"
+  ((schema% "message M { int32 b = 2; string a = 1; }" : Schema) ==
+    [(1, .scalar .string), (2, .scalar .int32)])
+#eval check "schema source: nested message declaration"
+  ((schema% "
+     message Outer {
+       message Inner { string s = 1; }
+       Inner inner = 1;
+     }
+   " : Schema) == [(1, .message ([(1, .scalar .string)] : Schema))])
+#eval check "schema source: enum is an int32-range varint scalar"
+  ((schema% "
+     enum Color { NONE = 0; RED = 1; }
+     message M { Color color = 1; }
+   " : Schema) == [(1, .scalar .enum)])
+#eval check "schema source: repeated scalar is one packed entry"
+  ((schema% "message M { repeated uint32 xs = 1; }" : Schema) ==
+    [(1, .repeated (.scalar .uint32))])
+#eval check "schema source: comments and package/syntax are accepted"
+  ((schema% "
+     // line comment
+     syntax = \"proto3\";
+     package demo.deep;
+     /* block
+        comment */
+     message M { string s = 1; reserved 2, 3 to 5; }
+   " : Schema) == [(1, .scalar .string)])
+
+def parseError? (src : String) : Option String :=
+  match parseSchema src with
+  | .error e => some e
+  | .ok _ => none
+
+#eval check "schema source: recursive message is rejected"
+  ((parseError? "message A { A next = 1; }").isSome)
+#eval check "schema source: unknown field type is rejected"
+  ((parseError? "message A { Missing x = 1; }").isSome)
+#eval check "schema source: duplicate field number is rejected"
+  ((parseError? "message A { int32 x = 1; int32 y = 1; }").isSome)
+#eval check "schema source: packed=false is rejected"
+  ((parseError? "message A { repeated int32 xs = 1 [packed = false]; }").isSome)
+#eval check "schema source: map fields are rejected"
+  ((parseError? "message A { map<string, int32> m = 1; }").isSome)
+#eval check "schema source: proto2 is rejected"
+  ((parseError? "syntax = \"proto2\"; message A { optional int32 x = 1; }").isSome)
+#eval check "schema source: multiple messages require parseMessage"
+  ((parseError? "message A { int32 x = 1; } message B { int32 y = 1; }").isSome)
 
 end CanonicalProto

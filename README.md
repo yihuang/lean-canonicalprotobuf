@@ -16,13 +16,15 @@ Status: **every theorem is proved, no `sorry`**, no dependencies beyond Lean cor
 
 ```
 CanonicalProtobuf/
-  Wire.lean       minimal varints, little-endian fixed integers, length prefixes
-  Model.lean      schemas, values, the canonicity predicate `canonMsg`
-  Encode.lean     the canonical encoder
-  Decode.lean     the strict decoder
-  Proofs.lean     payload lemmas; decoder soundness and completeness
-  Bijection.lean  `encode`/`decode` on canonical messages; the bijection
-  Examples.lean   27 build-time checks (round trips and rejections)
+  Wire.lean        minimal varints, little-endian fixed integers, length prefixes
+  Model.lean       schemas, values, the canonicity predicate `canonMsg`
+  Encode.lean      the canonical encoder
+  Decode.lean      the strict decoder
+  Proofs.lean      payload lemmas; decoder soundness and completeness
+  Bijection.lean   `encode`/`decode` on canonical messages; the bijection
+  SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
+  SchemaMacro.lean   the `schema%` term notation
+  Examples.lean    43 build-time checks (round trips, rejections, parsing)
 ```
 
 ## Why canonical, not merely deterministic
@@ -77,6 +79,47 @@ def alice : Msg :=
 (`bytes : List Nat → Bytes` is a convenience from `Examples.lean`; `Bytes` is
 `List UInt8`.)
 
+The same schema can be written directly in proto3 source syntax:
+
+```lean
+def userSchema : Schema := schema% "
+  message User {
+    string          name   = 1;
+    int32           id     = 2;
+    repeated uint32 scores = 3;
+  }
+"
+```
+
+`schema% "..."` parses a source with a single top-level message;
+`schema% User "..."` selects a named message when the source declares several.
+The parser is also available as a function: `parseSchema (src : String)` and
+`parseMessage (src : String) (name : String)` return `Except String Schema`.
+
+## Schema source syntax
+
+`SchemaSource.lean` is a small, dependency-free parser for the proto3 subset
+that the codec can represent.  It supports:
+
+* `syntax = "proto3";`, `package`, `reserved`, and file/message-level `option`
+  statements (accepted and ignored);
+* `message` declarations, including nested `message` and `enum` declarations,
+  with forward references and lexical type lookup (innermost scope first);
+* fields of scalar type, message type, or enum type (`enum` becomes the
+  `int32`-range varint scalar `.enum`);
+* `repeated`, `optional` (scalars and enums), and plain labels;
+* `float`/`double` as aliases for their bit-pattern types `fixed32`/`fixed64`;
+* field options `[packed = true]` on packable repeated scalars, plus ignored
+  `deprecated` and `json_name`.
+
+Fields may appear in any order: the parser sorts them by field number (the
+order `Schema.wf` requires and the encoder emits), and rejects duplicate field
+numbers or names, out-of-range numbers, unknown types, recursive message types
+(unsupported because `Schema` is a finite tree), and malformed sources.
+Unsupported constructs fail with an error: imports, maps, `oneof`, groups,
+extensions, `required`, proto2 sources, and `[packed = false]` (canonical
+repeated scalars are always packed).
+
 ## The verified interface
 
 The codec is presented in layers, so that the proofs can talk about the codec
@@ -130,8 +173,9 @@ sharing its number, and a packed run as one `.repeated` entry.
 
 ## Scope
 
-This is a codec model, not a protobuf compiler: schemas are Lean values, and
-there is no `.proto` parser, no code generation, and no JSON/text format.
+This is a codec model, not a protobuf compiler: schemas can be written either
+as Lean values or in the proto3 source syntax above, but there is no code
+generation and no JSON/text format.
 
 Deliberately out of scope:
 
@@ -225,7 +269,7 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Examples.lean` runs 27 checks at compile time; a failing check fails the build:
+`Examples.lean` runs 43 checks at compile time; a failing check fails the build:
 
 ```
 ok: person encodes to the expected bytes
@@ -246,4 +290,7 @@ They cover round trips (including empty nested messages), default omission versu
 explicit `optional` presence, sign-extended `int32`, zigzag `sint32`,
 little-endian `fixed32`, `bool` range checks, UTF-8 validation, out-of-range
 integers, and rejection of over-long varints, unknown fields, wrong field order,
-unpacked runs, truncated payloads and non-canonical nesting.
+unpacked runs, truncated payloads and non-canonical nesting.  The schema source
+tests additionally parse the README's `Friend`/`Person` example, nested types,
+enums, comments and field sorting, and check that recursive, unknown, duplicate,
+map, proto2 and non-canonical (`packed = false`) sources are rejected.
