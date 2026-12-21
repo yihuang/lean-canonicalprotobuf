@@ -57,36 +57,6 @@ def ByteList.toBytes (l : ByteList) : Bytes := l.toByteArray
 @[simp] theorem toBytes_size (l : ByteList) : l.toBytes.size = l.length :=
   List.size_toByteArray
 
-/-! ### `if`-reduction lemmas
-
-The installed toolchain deprecates `if_pos` / `if_neg` / `dif_pos` / `dif_neg`
-in favour of `ite_eq_left` / `ite_eq_right` / `dite_eq_left` / `dite_eq_right`,
-but this build does not export the new names; these are the same statements. -/
-
-theorem ite_eq_left {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t e : α} :
-    (ite c t e) = t := by
-  cases h with
-  | isTrue _ => rfl
-  | isFalse hnc => exact absurd hc hnc
-
-theorem ite_eq_right {c : Prop} {h : Decidable c} (hnc : ¬c) {α : Sort u} {t e : α} :
-    (ite c t e) = e := by
-  cases h with
-  | isTrue hc => exact absurd hc hnc
-  | isFalse _ => rfl
-
-theorem dite_eq_left {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t : c → α} {e : ¬c → α} :
-    (dite c t e) = t hc := by
-  cases h with
-  | isTrue _ => rfl
-  | isFalse hnc => exact absurd hc hnc
-
-theorem dite_eq_right {c : Prop} {h : Decidable c} (hnc : ¬c) {α : Sort u} {t : c → α} {e : ¬c → α} :
-    (dite c t e) = e hnc := by
-  cases h with
-  | isTrue hc => exact absurd hc hnc
-  | isFalse _ => rfl
-
 /-! ### Varints (base 128, little endian, minimal) -/
 
 /-- Encode `n` in at most `fuel` seven-bit groups.  For `n < 128 ^ fuel` this
