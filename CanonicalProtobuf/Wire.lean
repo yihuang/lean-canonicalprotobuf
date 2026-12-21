@@ -57,6 +57,36 @@ def ByteList.toBytes (l : ByteList) : Bytes := l.toByteArray
 @[simp] theorem toBytes_size (l : ByteList) : l.toBytes.size = l.length :=
   List.size_toByteArray
 
+/-! ### `if`-reduction lemmas
+
+The installed toolchain deprecates `if_pos` / `if_neg` / `dif_pos` / `dif_neg`
+in favour of `ite_eq_left` / `ite_eq_right` / `dite_eq_left` / `dite_eq_right`,
+but this build does not export the new names; these are the same statements. -/
+
+theorem ite_eq_left {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t e : α} :
+    (ite c t e) = t := by
+  cases h with
+  | isTrue _ => rfl
+  | isFalse hnc => exact absurd hc hnc
+
+theorem ite_eq_right {c : Prop} {h : Decidable c} (hnc : ¬c) {α : Sort u} {t e : α} :
+    (ite c t e) = e := by
+  cases h with
+  | isTrue hc => exact absurd hc hnc
+  | isFalse _ => rfl
+
+theorem dite_eq_left {c : Prop} {h : Decidable c} (hc : c) {α : Sort u} {t : c → α} {e : ¬c → α} :
+    (dite c t e) = t hc := by
+  cases h with
+  | isTrue _ => rfl
+  | isFalse hnc => exact absurd hc hnc
+
+theorem dite_eq_right {c : Prop} {h : Decidable c} (hnc : ¬c) {α : Sort u} {t : c → α} {e : ¬c → α} :
+    (dite c t e) = e hnc := by
+  cases h with
+  | isTrue hc => exact absurd hc hnc
+  | isFalse _ => rfl
+
 /-! ### Varints (base 128, little endian, minimal) -/
 
 /-- Encode `n` in at most `fuel` seven-bit groups.  For `n < 128 ^ fuel` this
@@ -149,20 +179,20 @@ theorem varintRead_encodeAux : ∀ fuel n shift acc rest,
       cases fuel with
       | zero =>
           have hn' : n < 128 := by simpa using hn
-          rw [varintEncodeAux.eq_2, if_pos hn']
+          rw [varintEncodeAux.eq_2, ite_eq_left hn']
           simp only [List.cons_append, List.nil_append, varintRead.eq_2]
-          rw [if_pos (by rw [UInt8.toNat_ofNat']; omega)]
+          rw [ite_eq_left (by rw [UInt8.toNat_ofNat']; omega)]
           rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
       | succ fuel =>
           rw [varintEncodeAux.eq_2]
           by_cases hsmall : n < 128
-          · rw [if_pos hsmall]
+          · rw [ite_eq_left hsmall]
             simp only [List.cons_append, List.nil_append, varintRead.eq_2]
-            rw [if_pos (by rw [UInt8.toNat_ofNat']; omega)]
+            rw [ite_eq_left (by rw [UInt8.toNat_ofNat']; omega)]
             rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-          · rw [if_neg hsmall]
+          · rw [ite_eq_right hsmall]
             simp only [List.cons_append, varintRead.eq_2]
-            rw [if_neg (by rw [UInt8.toNat_ofNat']; omega)]
+            rw [ite_eq_right (by rw [UInt8.toNat_ofNat']; omega)]
             have hbyte : (UInt8.ofNat (n % 128 + 128)).toNat = n % 128 + 128 := by
               rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
             have hmod : (n % 128 + 128) % 128 = n % 128 := by omega
@@ -195,11 +225,11 @@ theorem varintDecode_sound {b : ByteList} {v : Nat} {rest : ByteList}
       rw [hread] at h
       dsimp only at h
       by_cases hc : varintEncode v' ++ r' = b
-      · rw [if_pos hc] at h
+      · rw [ite_eq_left hc] at h
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
         exact hc
-      · rw [if_neg hc] at h
+      · rw [ite_eq_right hc] at h
         simp at h
 
 theorem varintDecode_lt {b : ByteList} {v : Nat} {rest : ByteList}
@@ -212,16 +242,16 @@ theorem varintDecode_lt {b : ByteList} {v : Nat} {rest : ByteList}
       rw [hread] at h
       dsimp only at h
       by_cases hc : varintEncode v' ++ r' = b
-      · rw [if_pos hc] at h
+      · rw [ite_eq_left hc] at h
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨_, rfl, rfl⟩ := h
         exact varintRead_lt hread
-      · rw [if_neg hc] at h
+      · rw [ite_eq_right hc] at h
         simp at h
 
 /-- The decoder consumes at least one byte. -/
 theorem varintDecode_cons {b : ByteList} {v : Nat} {rest : ByteList}
-    (h : varintDecode b = some (v, rest)) (hb : 0 < b.length) : rest.length < b.length :=
+    (h : varintDecode b = some (v, rest)) (_hb : 0 < b.length) : rest.length < b.length :=
   varintDecode_lt h
 
 /-! ### Fixed-width little-endian integers -/
@@ -234,7 +264,7 @@ def leBytes : Nat → Nat → ByteList
 /-- Read exactly `k` little-endian bytes. -/
 def leRead : Nat → ByteList → Option (Nat × ByteList)
   | 0, b => some (0, b)
-  | k + 1, [] => none
+  | _ + 1, [] => none
   | k + 1, x :: xs =>
       match leRead k xs with
       | none => none
@@ -337,7 +367,7 @@ def split (n : Nat) (b : ByteList) : Option (ByteList × ByteList) :=
 
 theorem split_of_length (l₁ l₂ : ByteList) : split l₁.length (l₁ ++ l₂) = some (l₁, l₂) := by
   unfold split
-  rw [if_pos (by simp)]
+  rw [ite_eq_left (by simp)]
   rw [List.take_left, List.drop_left]
 
 theorem split_sound {n : Nat} {b : ByteList} {pre post : ByteList}

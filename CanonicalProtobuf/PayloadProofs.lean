@@ -245,7 +245,7 @@ theorem unpack_sound {st : ScalarTy} (hp : st.packable = true) {b : ByteList} {v
       rw [hrec] at h
       try dsimp only at h
       by_cases hr : r.isEmpty
-      · rw [if_pos hr] at h
+      · rw [ite_eq_left hr] at h
         simp only [Option.some.injEq] at h
         subst h
         have hb := unpackAux_sound hp b vs' r hrec
@@ -253,7 +253,7 @@ theorem unpack_sound {st : ScalarTy} (hp : st.packable = true) {b : ByteList} {v
         cases r with
         | nil => simp
         | cons y ys => simp at hr
-      · rw [if_neg hr] at h; simp at h
+      · rw [ite_eq_right hr] at h; simp at h
 
 /-- Completeness of a packed run: it consumes exactly its own packing.
 Structural induction on the element list. -/
@@ -318,7 +318,7 @@ theorem parsePiece_wt {ty : FieldTy} {wt : Nat} {b : ByteList} {piece : Piece} {
   unfold parsePiece at h
   by_cases hwt : wt = (ty.expectedWire).code
   · exact hwt
-  · rw [if_neg hwt] at h; simp at h
+  · rw [ite_eq_right hwt] at h; simp at h
 
 theorem keyBytes_nonempty (num : Nat) (wt : WireType) : 0 < (keyBytes num wt).length := by
   unfold keyBytes; exact varintEncode_nonempty _
@@ -329,7 +329,7 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
     ∀ (num : Nat), encodeField num ty v = keyBytes num ty.expectedWire ++ fullPayload ty v := by
   have hwt := parsePiece_wt h
   unfold parsePiece at h
-  rw [if_pos hwt] at h
+  rw [ite_eq_left hwt] at h
   try dsimp only at h
   cases ty with
   | scalar st =>
@@ -363,7 +363,7 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
       | scalar st =>
           dsimp only at h
           by_cases hpk : st.packable = true
-          · rw [if_pos hpk] at h
+          · rw [ite_eq_left hpk] at h
             try dsimp only at h
             cases hl : parseLen b with
             | none => rw [hl] at h; simp at h
@@ -377,17 +377,17 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
                     rw [hu] at h
                     try dsimp only at h
                     by_cases hv : vs.isEmpty = true
-                    · rw [if_pos hv] at h; simp at h
-                    · rw [if_neg hv] at h
+                    · rw [ite_eq_left hv] at h; simp at h
+                    · rw [ite_eq_right hv] at h
                       simp only [Option.some.injEq, Prod.mk.injEq, Piece.full.injEq] at h
                       obtain ⟨rfl, rfl⟩ := h
                       have h1 := parseLen_sound hl
                       have h2 := unpack_sound hpk hu
                       refine ⟨?_, fun num => ?_⟩
                       · rw [fullPayload, ← h2, h1]
-                      · rw [encodeField.eq_4, if_pos hpk, FieldTy.expectedWire, fullPayload,
+                      · rw [encodeField.eq_4, ite_eq_left hpk, FieldTy.expectedWire, fullPayload,
                           List.append_assoc]
-          · rw [if_neg hpk] at h
+          · rw [ite_eq_right hpk] at h
             try dsimp only at h
             cases hs : parseScalarPayload st b with
             | none => rw [hs] at h; simp at h
@@ -416,7 +416,7 @@ theorem parsePiece_body_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sc
         keyBytes num ty.expectedWire ++ (varintEncode chunk.length ++ chunk) := by
   have hwt := parsePiece_wt h
   unfold parsePiece at h
-  rw [if_pos hwt] at h
+  rw [ite_eq_left hwt] at h
   try dsimp only at h
   cases ty with
   | scalar st =>
@@ -443,11 +443,11 @@ theorem parsePiece_body_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sc
       | scalar st =>
           dsimp only at h
           by_cases hpk : st.packable = true
-          · rw [if_pos hpk] at h
+          · rw [ite_eq_left hpk] at h
             exfalso
             repeat' (split at h)
             all_goals simp_all
-          · rw [if_neg hpk] at h
+          · rw [ite_eq_right hpk] at h
             exfalso
             repeat' (split at h)
             all_goals simp_all

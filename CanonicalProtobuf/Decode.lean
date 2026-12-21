@@ -207,7 +207,7 @@ theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : ByteList} {p : Piece} {
           simp only [parsePiece] at h
           split at h
           · by_cases hp : st.packable
-            · simp only [if_pos hp] at h
+            · simp only [ite_eq_left hp] at h
               cases hq : parseLen b with
               | none => simp [hq] at h
               | some q =>
@@ -221,7 +221,7 @@ theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : ByteList} {p : Piece} {
                           simp only [hq, hu, hvi] at h
                           obtain ⟨_, rfl⟩ := h
                           exact (parseLen_len hq).2
-            · simp only [if_neg hp] at h
+            · simp only [ite_eq_right hp] at h
               exact map_len_lt h
           · simp at h
       | message s =>
@@ -273,7 +273,7 @@ theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sche
           simp only [parsePiece] at h
           split at h
           · by_cases hp : st.packable
-            · simp only [if_pos hp] at h
+            · simp only [ite_eq_left hp] at h
               cases hq : parseLen b with
               | none => simp [hq] at h
               | some q =>
@@ -285,7 +285,7 @@ theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sche
                       · simp [hq, hu, hvi] at h
                       · simp only [hq, hu, hvi] at h
                         simp at h
-            · simp only [if_neg hp] at h
+            · simp only [ite_eq_right hp] at h
               obtain ⟨⟨v, r0⟩, _, hpe⟩ := map_inv h
               simp only [Prod.mk.injEq] at hpe
               simp at hpe

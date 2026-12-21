@@ -45,7 +45,7 @@ theorem fieldsOk_cons {s : Schema} {n : Nat} {v : Val} {rest : Msg}
   refine ⟨?_, h2⟩
   revert h1
   cases hf : findField s n with
-  | none => intro h1; simp only [hf] at h1; simp at h1
+  | none => intro h1; simp at h1
   | some ty => intro h1; exact ⟨ty, rfl, h1⟩
 
 theorem canonMsgRaw_facts {s : Schema} {m : Msg} (h : canonMsgRaw s m = true) :
@@ -99,25 +99,25 @@ theorem parsePiece_complete_scalar {st : ScalarTy} {sv : SVal} (rest : ByteList)
     (hok : SVal.ok st sv = true) :
     parsePiece (FieldTy.scalar st) st.wire.code (payloadOf st sv ++ rest) =
       some (.full (.scalar sv), rest) := by
-  simp only [parsePiece, FieldTy.expectedWire, if_pos rfl, ↓reduceIte, Option.map,
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, Option.map,
     parseScalarPayload_complete rest hok]
 
 theorem parsePiece_complete_optional {st : ScalarTy} {sv : SVal} (rest : ByteList)
     (hok : SVal.ok st sv = true) :
     parsePiece (FieldTy.optional st) st.wire.code (payloadOf st sv ++ rest) =
       some (.full (.scalar sv), rest) := by
-  simp only [parsePiece, FieldTy.expectedWire, if_pos rfl, ↓reduceIte, Option.map,
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, Option.map,
     parseScalarPayload_complete rest hok]
 
 theorem parsePiece_complete_msg {s : Schema} {chunk : ByteList} (rest : ByteList) :
     parsePiece (.message s) WireType.len.code (varintEncode chunk.length ++ chunk ++ rest) =
       some (.body s chunk, rest) := by
-  simp only [parsePiece, FieldTy.expectedWire, if_pos rfl, ↓reduceIte, parseLen_complete]
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, parseLen_complete]
 
 theorem parsePiece_complete_repMsg {s : Schema} {chunk : ByteList} (rest : ByteList) :
     parsePiece (.repeated (.message s)) WireType.len.code
       (varintEncode chunk.length ++ chunk ++ rest) = some (.body s chunk, rest) := by
-  simp only [parsePiece, FieldTy.expectedWire, if_pos rfl, ↓reduceIte, parseLen_complete]
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, parseLen_complete]
 
 theorem parsePiece_complete_packed {st : ScalarTy} {vs : List SVal}
     (hpk : st.packable = true) (hne : vs.isEmpty = false)
@@ -125,21 +125,19 @@ theorem parsePiece_complete_packed {st : ScalarTy} {vs : List SVal}
     parsePiece (FieldTy.repeated (ElemTy.scalar st)) WireType.len.code
       (varintEncode (packConcat st vs).length ++ packConcat st vs ++ rest) =
       some (.full (.repeated vs), rest) := by
-  simp only [parsePiece, FieldTy.expectedWire, if_pos rfl, ↓reduceIte, hpk]
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, hpk]
   rw [parseLen_complete]
   dsimp only
   rw [unpack_complete hpk hall]
   dsimp only
-  rw [if_neg (by simpa using hne)]
+  rw [ite_eq_right (by simpa using hne)]
 
 theorem parsePiece_complete_elem {st : ScalarTy} {sv : SVal} (hpk : st.packable = false)
     (hok : SVal.ok st sv = true) (rest : ByteList) :
     parsePiece (FieldTy.repeated (ElemTy.scalar st)) WireType.len.code
       (payloadOf st sv ++ rest) = some (.full (.scalar sv), rest) := by
-  have hwire : st.wire.code = WireType.len.code := by
-    cases hc : st.cls <;> simp [ScalarTy.packable, hc, ScalarTy.wire] at hpk ⊢
-  simp only [parsePiece, FieldTy.expectedWire, hwire, if_pos rfl, ↓reduceIte, hpk]
-  simp only [Bool.false_eq_true, if_false]
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, hpk]
+  simp only [Bool.false_eq_true, ite_false]
   simp only [Option.map, parseScalarPayload_complete rest hok]
 
 
@@ -237,7 +235,7 @@ theorem encodeField_fullPayload {num : Nat} {ty : FieldTy} {v : Val}
               unfold canonRep at hc
               simp only [Bool.and_eq_true] at hc
               obtain ⟨⟨hpk, _⟩, _⟩ := hc
-              rw [encodeField.eq_4, if_pos hpk, FieldTy.expectedWire, fullPayload, List.append_assoc]
+              rw [encodeField.eq_4, ite_eq_left hpk, FieldTy.expectedWire, fullPayload, List.append_assoc]
           | scalar sv =>
               have hne : (∀ (st' : ScalarTy) (vs : List SVal),
                   Val.scalar sv = Val.repeated vs → (ElemTy.scalar st) = ElemTy.scalar st' → False) := by
@@ -329,11 +327,11 @@ theorem decodeBodyRaw_sound : ∀ (s : Schema) (last : Nat) (b : ByteList) (m : 
                     try dsimp only at h
                     have hvarb : varintEncode key ++ b1 = x :: xs := varintDecode_sound hvar
                     by_cases hlt : key / 8 < last
-                    · rw [if_pos hlt] at h; simp at h
-                    · rw [if_neg hlt] at h
+                    · rw [ite_eq_left hlt] at h; simp at h
+                    · rw [ite_eq_right hlt] at h
                       by_cases hcnd : (decide (key / 8 = last) && !ty.isMulti) = true
-                      · rw [if_pos hcnd] at h; simp at h
-                      · rw [if_neg hcnd] at h
+                      · rw [ite_eq_left hcnd] at h; simp at h
+                      · rw [ite_eq_right hcnd] at h
                         try dsimp only at h
                         cases hpiece : parsePiece ty (key % 8) b1 with
                         | none => rw [hpiece] at h; simp at h
@@ -509,7 +507,7 @@ theorem parsePiece_complete {ty : FieldTy} {v : Val} (hc : canonField ty v = tru
               · intro sch chunk hpiece; cases hpiece
           | scalar sv =>
               unfold canonField canonRep at hc
-              simp only [Bool.and_eq_true, Bool.not_eq_true] at hc
+              simp only [Bool.and_eq_true] at hc
               obtain ⟨hpk, hok⟩ := hc
               have hpk' : st.packable = false := by simpa using hpk
               refine ⟨.full (.scalar sv), ?_, ?_, ?_⟩
@@ -567,9 +565,9 @@ theorem decodeBodyRaw_key (s : Schema) (last : Nat) (key : Nat) (ty : FieldTy)
   try dsimp only
   rw [hfind]
   try dsimp only
-  rw [if_neg hlt]
+  rw [ite_eq_right hlt]
   try dsimp only
-  rw [if_neg hcnd]
+  rw [ite_eq_right hcnd]
   try dsimp only
   rw [hpiece]
   try dsimp only
@@ -792,11 +790,11 @@ theorem decodeBodyCanonRaw_sound {s : Schema} {b : ByteList} {m : Msg}
       rw [hd] at h
       try dsimp only at h
       by_cases hc : canonMsgRaw s m' = true
-      · rw [if_pos hc] at h
+      · rw [ite_eq_left hc] at h
         simp only [Option.some.injEq] at h
         subst h
         exact decodeBodyRaw_sound s 0 b m' hd
-      · rw [if_neg hc] at h; simp at h
+      · rw [ite_eq_right hc] at h; simp at h
 
 end CanonicalProto
 

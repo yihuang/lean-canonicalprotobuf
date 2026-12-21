@@ -145,7 +145,7 @@ theorem sortedOk_same_num {s : Schema} {n : Nat} {vs : List Val}
 /-- Looking up any *other* number skips the head field. -/
 theorem findField_tail {n m : Nat} {ty : FieldTy} {rest : Schema} (h : m ≠ n) :
     findField ((m, ty) :: rest) n = findField rest n := by
-  have hmn : (m == n) = false := by simp [beq_iff_eq, h]
+  have hmn : (m == n) = false := by simp [h]
   simp [findField, List.find?, hmn]
 
 @[simp] theorem isMultiField_head (n : Nat) (ty : FieldTy) (rest : Schema) :
@@ -437,10 +437,10 @@ theorem Host.encode_ok : (st : ScalarTy) → (x : Host st) → SVal.ok st (Host.
       unfold signExt64
       split <;> simp_all <;> omega
   | .uint32, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.true_and]
       exact UInt32.toNat_lt x
   | .uint64, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.true_and]
       exact UInt64.toNat_lt x
   | .sint32, x => by
       simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
@@ -455,16 +455,16 @@ theorem Host.encode_ok : (st : ScalarTy) → (x : Host st) → SVal.ok st (Host.
       unfold zigzag
       split <;> simp_all <;> omega
   | .fixed32, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_eq_true]
       exact ⟨UInt32.toNat_lt x, UInt32.toNat_lt x⟩
   | .fixed64, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_eq_true]
       exact ⟨UInt64.toNat_lt x, UInt64.toNat_lt x⟩
   | .sfixed32, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_eq_true]
       exact ⟨UInt32.toNat_lt x, UInt32.toNat_lt x⟩
   | .sfixed64, x => by
-      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_true, Bool.true_and, Bool.and_eq_true]
+      simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange, decide_eq_true_eq, Bool.and_eq_true]
       exact ⟨UInt64.toNat_lt x, UInt64.toNat_lt x⟩
   | .bool, b => by
       simp only [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]

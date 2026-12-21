@@ -22,7 +22,7 @@ def encode (s : CanonicalSchema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.v
 
 /-- The strict decoder. -/
 def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
-  match h : decodeBodyCanon s b with
+  match decodeBodyCanon s b with
   | none => none
   | some m =>
       if hc : canonMsg s m = true then some ⟨m, hc⟩ else none
@@ -39,12 +39,12 @@ theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
       rw [hd] at h
       try dsimp only at h
       by_cases hc : canonMsg s m' = true
-      · rw [dif_pos hc] at h
+      · rw [dite_eq_left hc] at h
         simp only [Option.some.injEq] at h
         subst h
         show (encodeMsgRaw s.fields m').toBytes = b
         rw [decodeBodyCanonRaw_sound hd, toByteList_toBytes]
-      · rw [dif_neg hc] at h; simp at h
+      · rw [dite_eq_right hc] at h; simp at h
 
 /-- The decoder is injective on canonical byte strings. -/
 theorem decode_injective {s : CanonicalSchema} {b1 b2 : Bytes} {m : CanonicalMsg s}
