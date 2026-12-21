@@ -28,6 +28,10 @@
   order; the parsed schema sorts them by field number (which is what
   `Schema.wf` requires and what the encoder emits).
 
+  A type name that is not declared in the source is kept as a `.external`
+  reference in `SchemaExpr`; the `schema%` notation resolves it as a Lean
+  identifier of type `Schema`, while `parseSchema`/`parseMessage` reject it.
+
   Deliberately unsupported, matching the model: maps, `oneof`, groups,
   extensions, imports, `required`, and recursive message types (a `Schema` is a
   finite tree, so a message cannot contain itself).  `reserved`, `package` and
@@ -430,20 +434,37 @@ private def sortFields : List FieldAst → List FieldAst
   | [] => []
   | f :: fs => insertField f (sortFields fs)
 
+/-- A parsed schema expression before external references are resolved.
+
+Types declared in the source are inlined as `.message`; a type name that is
+not declared in the source stays `.external` and can be resolved by the caller
+(the `schema%` notation resolves it as a Lean identifier of type `Schema`). -/
+inductive SchemaTy where
+  | scalar (st : ScalarTy)
+  | message (fields : List (Nat × SchemaTy))
+  | repeated (ty : SchemaTy)
+  | optional (st : ScalarTy)
+  | external (parts : List String)
+
+/-- A parsed schema: numbered fields whose types may still contain `.external`
+references. -/
+abbrev SchemaExpr := List (Nat × SchemaTy)
+
 private inductive ResolvedTy where
   | scalar (st : ScalarTy)
-  | message (s : Schema)
+  | message (s : SchemaExpr)
+  | external (parts : List String)
 
 mutual
 private partial def resolveMessage (env : List (List String × Decl))
     (visiting : List (List String)) (path : List String)
-    (fields : List FieldAst) : Except String Schema := do
+    (fields : List FieldAst) : Except String SchemaExpr := do
   checkFields (String.intercalate "." path) fields
   resolveFields env visiting path (sortFields fields)
 
 private partial def resolveFields (env : List (List String × Decl))
     (visiting : List (List String)) (scope : List String) :
-    List FieldAst → Except String Schema
+    List FieldAst → Except String SchemaExpr
   | [] => .ok []
   | f :: rest => do
       let ty ← resolveFieldTy env visiting scope f
@@ -452,13 +473,12 @@ private partial def resolveFields (env : List (List String × Decl))
 
 private partial def resolveFieldTy (env : List (List String × Decl))
     (visiting : List (List String)) (scope : List String)
-    (f : FieldAst) : Except String FieldTy := do
+    (f : FieldAst) : Except String SchemaTy := do
   let base : ResolvedTy ← match f.ty with
     | .scalar st => .ok (.scalar st)
     | .named parts =>
         match resolveType env scope parts with
-        | none =>
-            .error s!"unknown type '{String.intercalate "." parts}' in field '{f.name}'"
+        | none => .ok (.external parts)
         | some (_, .enum _ _) => .ok (.scalar .enum)
         | some (target, .message _ nfields _) =>
             if visiting.any (fun p => p == target) then
@@ -469,6 +489,7 @@ private partial def resolveFieldTy (env : List (List String × Decl))
   match f.label, base with
   | .plain, .scalar st => .ok (.scalar st)
   | .plain, .message s => .ok (.message s)
+  | .plain, .external parts => .ok (.external parts)
   | .repeated, .scalar st =>
       if f.packed && !st.packable then
         .error s!"field '{f.name}': type is not packable, so [packed = true] is invalid"
@@ -477,8 +498,14 @@ private partial def resolveFieldTy (env : List (List String × Decl))
       if f.packed then
         .error s!"field '{f.name}': message fields cannot be packed"
       else .ok (.repeated (.message s))
+  | .repeated, .external parts =>
+      if f.packed then
+        .error s!"field '{f.name}': message fields cannot be packed"
+      else .ok (.repeated (.external parts))
   | .optional, .scalar st => .ok (.optional st)
   | .optional, .message _ =>
+      .error s!"field '{f.name}': optional message fields are not supported"
+  | .optional, .external _ =>
       .error s!"field '{f.name}': optional message fields are not supported"
 end
 
@@ -499,29 +526,77 @@ private def findRootMessage (decls : List Decl) (name : String) :
   | some (_, .enum _ _) => .error s!"'{name}' is an enum, not a message"
   | none => .error s!"message '{name}' is not declared"
 
-/-- Parse a proto3 schema source and resolve the top-level message `name` as the
-root schema.  Message and enum declarations may contain nested declarations and
-may reference types declared later in the file. -/
-def parseMessage (src : String) (name : String) : Except String Schema := do
-  let decls ← parseDecls src
+private def resolveRootMessage (decls : List Decl) (name : String) :
+    Except String SchemaExpr := do
   let (env, path, fields) ← findRootMessage decls name
-  let sch ← resolveMessage env [] path fields
-  if Schema.wf sch then .ok sch
-  else .error s!"message '{name}' does not form a well-formed schema"
+  resolveMessage env [] path fields
 
-/-- Parse a proto3 schema source that declares exactly one top-level message,
-and return its schema. -/
-def parseSchema (src : String) : Except String Schema := do
-  let decls ← parseDecls src
+private def singleMessageName (decls : List Decl) : Except String String :=
   let msgs := decls.filterMap fun d =>
     match d with
     | .message n _ _ => some n
     | .enum _ _ => none
   match msgs with
   | [] => .error "no message declared in schema source"
-  | [n] => parseMessage src n
+  | [n] => .ok n
   | _ =>
       .error s!"multiple messages declared ({String.intercalate ", " msgs}); use parseMessage to choose one"
+
+/-- Parse a proto3 schema source and resolve the top-level message `name` as an
+unresolved schema expression.  Named types not declared in the source become
+`.external` references. -/
+def parseMessageExpr (src : String) (name : String) : Except String SchemaExpr := do
+  let decls ← parseDecls src
+  resolveRootMessage decls name
+
+/-- Parse a proto3 schema source that declares exactly one top-level message as
+an unresolved schema expression. -/
+def parseSchemaExpr (src : String) : Except String SchemaExpr := do
+  let decls ← parseDecls src
+  let name ← singleMessageName decls
+  resolveRootMessage decls name
+
+mutual
+private partial def exprToFieldTy : SchemaTy → Except String FieldTy
+  | .scalar st => .ok (.scalar st)
+  | .message fields => do
+      let s ← exprToSchema fields
+      .ok (.message s)
+  | .repeated t => do
+      let t' ← exprToFieldTy t
+      .ok (.repeated t')
+  | .optional st => .ok (.optional st)
+  | .external parts =>
+      .error s!"unknown type '{String.intercalate "." parts}' (not declared in the schema source)"
+
+private partial def exprToSchema : SchemaExpr → Except String Schema
+  | [] => .ok []
+  | (n, t) :: rest => do
+      let ty ← exprToFieldTy t
+      let tail ← exprToSchema rest
+      .ok ((n, ty) :: tail)
+end
+
+/-- Parse a proto3 schema source and resolve the top-level message `name` as the
+root schema.  Message and enum declarations may contain nested declarations and
+may reference types declared later in the file.  The source must be
+self-contained: use `schema% Name "..."` to reference Lean `Schema` values. -/
+def parseMessage (src : String) (name : String) : Except String Schema := do
+  let decls ← parseDecls src
+  let expr ← resolveRootMessage decls name
+  let sch ← exprToSchema expr
+  if Schema.wf sch then .ok sch
+  else .error s!"message '{name}' does not form a well-formed schema"
+
+/-- Parse a proto3 schema source that declares exactly one top-level message,
+and return its schema.  The source must be self-contained. -/
+def parseSchema (src : String) : Except String Schema := do
+  let decls ← parseDecls src
+  let name ← singleMessageName decls
+  let expr ← resolveRootMessage decls name
+  let sch ← exprToSchema expr
+  if Schema.wf sch then .ok sch
+  else .error s!"message '{name}' does not form a well-formed schema"
 
 /-! ### Structural equality on schemas (for tests and tooling) -/
 

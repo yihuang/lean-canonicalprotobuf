@@ -24,7 +24,7 @@ CanonicalProtobuf/
   Bijection.lean   `encode`/`decode` on canonical messages; the bijection
   SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
   SchemaMacro.lean   the `schema%` term notation
-  Examples.lean    43 build-time checks (round trips, rejections, parsing)
+  Examples.lean    47 build-time checks (round trips, rejections, parsing)
 ```
 
 ## Why canonical, not merely deterministic
@@ -96,6 +96,24 @@ def userSchema : Schema := schema% "
 The parser is also available as a function: `parseSchema (src : String)` and
 `parseMessage (src : String) (name : String)` return `Except String Schema`.
 
+A type name that is not declared in the source is resolved as a Lean identifier
+of type `Schema`, so an existing schema can be reused as a nested message type:
+
+```lean
+def peopleSchema : Schema := schema% "
+  message People {
+    repeated personSchema people = 1;
+  }
+"
+```
+
+Resolution happens in the current Lean scope, so local variables work too
+(`def wrap (s : Schema) := schema% "message M { s payload = 1; }"`).  An
+unresolved name that is not a `Schema` is reported at the `schema%` term.  The
+pure `parseSchema`/`parseMessage` functions require self-contained sources and
+reject external references; `parseSchemaExpr`/`parseMessageExpr` expose the
+unresolved `SchemaExpr` (with `.external` nodes) for tooling.
+
 ## Schema source syntax
 
 `SchemaSource.lean` is a small, dependency-free parser for the proto3 subset
@@ -105,6 +123,8 @@ that the codec can represent.  It supports:
   statements (accepted and ignored);
 * `message` declarations, including nested `message` and `enum` declarations,
   with forward references and lexical type lookup (innermost scope first);
+* undeclared type names as references to existing Lean `Schema` values (in the
+  `schema%` notation; the pure functions reject them);
 * fields of scalar type, message type, or enum type (`enum` becomes the
   `int32`-range varint scalar `.enum`);
 * `repeated`, `optional` (scalars and enums), and plain labels;
@@ -269,7 +289,7 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Examples.lean` runs 43 checks at compile time; a failing check fails the build:
+`Examples.lean` runs 47 checks at compile time; a failing check fails the build:
 
 ```
 ok: person encodes to the expected bytes
@@ -292,5 +312,7 @@ little-endian `fixed32`, `bool` range checks, UTF-8 validation, out-of-range
 integers, and rejection of over-long varints, unknown fields, wrong field order,
 unpacked runs, truncated payloads and non-canonical nesting.  The schema source
 tests additionally parse the README's `Friend`/`Person` example, nested types,
-enums, comments and field sorting, and check that recursive, unknown, duplicate,
-map, proto2 and non-canonical (`packed = false`) sources are rejected.
+enums, comments and field sorting, reusing an existing `Schema` as a field type
+(both inside nested declarations and through a local parameter), and check that
+recursive, unknown, duplicate, map, proto2 and non-canonical (`packed = false`)
+sources are rejected.

@@ -16,6 +16,18 @@
   The source is parsed at elaboration time; parse errors are reported as Lean
   errors at the `schema%` term.  With several top-level messages, name the root:
   `schema% Person "..."`.
+
+  A field type that is not declared in the source is resolved as a Lean
+  identifier of type `Schema`, so existing schemas can be reused as nested
+  message types:
+
+  ```lean
+  def peopleSchema : Schema := schema% "
+  message People {
+    repeated personSchema people = 1;
+  }
+  "
+  ```
 -/
 import Lean
 import CanonicalProtobuf.SchemaSource
@@ -40,35 +52,61 @@ private def scalarTyToExpr : ScalarTy → Expr
   | .string => mkConst ``ScalarTy.string
   | .bytes => mkConst ``ScalarTy.bytes
 
-mutual
-private partial def schemaToExpr (s : Schema) : Expr :=
-  let natTy := mkConst ``Nat
-  let fieldTyTy := mkConst ``FieldTy
-  let pairTy := mkApp2 (mkConst ``Prod [0, 0]) natTy fieldTyTy
-  let cons := mkApp (mkConst ``List.cons [0]) pairTy
-  let nil := mkApp (mkConst ``List.nil [0]) pairTy
-  s.foldr (init := nil) fun (p : Nat × FieldTy) acc =>
-    let pair := mkApp4 (mkConst ``Prod.mk [0, 0]) natTy fieldTyTy
-      (mkNatLit p.1) (fieldTyToExpr p.2)
-    mkApp2 cons pair acc
+private def natTypeExpr : Expr := mkConst ``Nat
 
-private partial def fieldTyToExpr : FieldTy → Expr
-  | .scalar st => mkApp (mkConst ``FieldTy.scalar) (scalarTyToExpr st)
-  | .message s => mkApp (mkConst ``FieldTy.message) (schemaToExpr s)
-  | .repeated t => mkApp (mkConst ``FieldTy.repeated) (fieldTyToExpr t)
-  | .optional st => mkApp (mkConst ``FieldTy.optional) (scalarTyToExpr st)
+private def fieldTyTypeExpr : Expr := mkConst ``FieldTy
+
+private def pairTypeExpr : Expr :=
+  mkApp2 (mkConst ``Prod [0, 0]) natTypeExpr fieldTyTypeExpr
+
+private def schemaTypeExpr : Expr :=
+  mkApp (mkConst ``List [0]) pairTypeExpr
+
+private def nameFromParts (parts : List String) : Name :=
+  parts.foldl (fun acc s => Name.mkStr acc s) Name.anonymous
+
+private def elabExternalSchema (parts : List String) : TermElabM Expr := do
+  let ident := mkIdent (nameFromParts parts)
+  match ← Lean.Elab.Term.commitIfNoErrors? <|
+      Lean.Elab.Term.elabTermEnsuringType ident.raw (some schemaTypeExpr) with
+  | some e => pure e
+  | none =>
+      throwError s!"schema%: unknown type '{String.intercalate "." parts}' (not declared in the schema source and not a Lean `Schema`)"
+
+mutual
+private partial def schemaExprToExpr : SchemaExpr → TermElabM Expr
+  | [] => pure (mkApp (mkConst ``List.nil [0]) pairTypeExpr)
+  | (n, ty) :: rest => do
+      let tail ← schemaExprToExpr rest
+      let headTy ← schemaTyToExpr ty
+      let pair := mkApp4 (mkConst ``Prod.mk [0, 0]) natTypeExpr fieldTyTypeExpr
+        (mkNatLit n) headTy
+      pure (mkApp3 (mkConst ``List.cons [0]) pairTypeExpr pair tail)
+
+private partial def schemaTyToExpr : SchemaTy → TermElabM Expr
+  | .scalar st => pure (mkApp (mkConst ``FieldTy.scalar) (scalarTyToExpr st))
+  | .message fields => do
+      let s ← schemaExprToExpr fields
+      pure (mkApp (mkConst ``FieldTy.message) s)
+  | .repeated t => do
+      let e ← schemaTyToExpr t
+      pure (mkApp (mkConst ``FieldTy.repeated) e)
+  | .optional st => pure (mkApp (mkConst ``FieldTy.optional) (scalarTyToExpr st))
+  | .external parts => do
+      let s ← elabExternalSchema parts
+      pure (mkApp (mkConst ``FieldTy.message) s)
 end
 
 /-- `schema% "..."` parses a single-message schema source. -/
 elab "schema% " s:str : term => do
-  match parseSchema s.getString with
-  | .ok sch => return schemaToExpr sch
+  match parseSchemaExpr s.getString with
+  | .ok expr => schemaExprToExpr expr
   | .error msg => throwError "schema%: {msg}"
 
 /-- `schema% Name "..."` parses a schema source and selects message `Name`. -/
 elab "schema% " n:ident s:str : term => do
-  match parseMessage s.getString n.getId.toString with
-  | .ok sch => return schemaToExpr sch
+  match parseMessageExpr s.getString n.getId.toString with
+  | .ok expr => schemaExprToExpr expr
   | .error msg => throwError "schema%: {msg}"
 
 end CanonicalProto

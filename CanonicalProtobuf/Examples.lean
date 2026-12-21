@@ -189,6 +189,31 @@ def personSource : Schema := schema% Person "
      message M { string s = 1; reserved 2, 3 to 5; }
    " : Schema) == [(1, .scalar .string)])
 
+def peopleFromSource : Schema := schema% "
+  message People {
+    repeated personSchema people = 1;
+  }
+"
+
+#eval check "schema source: external Lean Schema as a field type"
+  (peopleFromSource == [(1, .repeated (.message personSchema))])
+#eval check "schema source: external schema inside a nested declaration"
+  ((schema% "
+     message Outer {
+       message Inner { friendSchema friend = 1; }
+       repeated Inner items = 1;
+     }
+   " : Schema) == [(1, .repeated (.message [(1, .message friendSchema)]))])
+
+def wrapSchema (s : Schema) : Schema := schema% "
+  message Wrapper { s payload = 1; }
+"
+
+#eval check "schema source: local Lean Schema parameter is resolved"
+  (wrapSchema friendSchema == [(1, .message friendSchema)])
+#eval check "schema source: external schema round-trips through the encoder"
+  (roundtrip peopleFromSource [(1, .message [(1, .scalar (.s al)), (2, .scalar (.n 42))])])
+
 def parseError? (src : String) : Option String :=
   match parseSchema src with
   | .error e => some e
