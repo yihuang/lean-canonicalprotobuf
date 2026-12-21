@@ -51,6 +51,7 @@ private def scalarTyToExpr : ScalarTy → Expr
   | .enum => mkConst ``ScalarTy.enum
   | .string => mkConst ``ScalarTy.string
   | .bytes => mkConst ``ScalarTy.bytes
+  | .uvarint => mkConst ``ScalarTy.uvarint
 
 private def natTypeExpr : Expr := mkConst ``Nat
 

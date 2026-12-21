@@ -55,6 +55,9 @@ inductive ScalarTy where
   | int32 | int64 | uint32 | uint64 | sint32 | sint64
   | fixed32 | fixed64 | sfixed32 | sfixed64
   | bool | enum | string | bytes
+  | /-- An unbounded minimal varint: byte-identical to `uint64` below 2^64, with no range
+    restriction. -/
+    uvarint
 deriving Repr, DecidableEq
 
 inductive SClass where
@@ -62,7 +65,7 @@ inductive SClass where
 deriving Repr, DecidableEq
 
 def ScalarTy.cls : ScalarTy → SClass
-  | .int32 | .int64 | .uint32 | .uint64 | .sint32 | .sint64 | .bool | .enum => .varint
+  | .int32 | .int64 | .uint32 | .uint64 | .sint32 | .sint64 | .bool | .enum | .uvarint => .varint
   | .fixed32 | .sfixed32 => .i32
   | .fixed64 | .sfixed64 => .i64
   | .string | .bytes => .len
@@ -88,6 +91,7 @@ def ScalarTy.inRange (st : ScalarTy) (n : Nat) : Bool :=
       decide (n < 2 ^ 31) || (decide (2 ^ 64 - 2 ^ 31 ≤ n) && decide (n < 2 ^ 64))
   | .uint32 | .sint32 | .fixed32 | .sfixed32 => decide (n < 2 ^ 32)
   | .uint64 | .int64 | .sint64 | .fixed64 | .sfixed64 => decide (n < 2 ^ 64)
+  | .uvarint => true
   | .bool => decide (n = 0) || decide (n = 1)
   | .string | .bytes => true
 
