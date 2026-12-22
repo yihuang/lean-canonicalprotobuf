@@ -9,3 +9,5 @@ import CanonicalProtobuf.Bijection
 import CanonicalProtobuf.Build
 import CanonicalProtobuf.SchemaSource
 import CanonicalProtobuf.SchemaMacro
+import CanonicalProtobuf.Proto
+import CanonicalProtobuf.ProtoMsg

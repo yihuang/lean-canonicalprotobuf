@@ -214,7 +214,7 @@ constructors mirror the four `FieldTy` shapes; the packed/unpacked split of
 repeated scalars is in the index, so multiplicity is enforced by the type. -/
 inductive Slot : FieldTy → Type where
   | scalar {st : ScalarTy} (v : Option (Wrapped (.scalar st))) : Slot (.scalar st)
-  | optional {st : ScalarTy} (v : Wrapped (.optional st)) : Slot (.optional st)
+  | optional {st : ScalarTy} (v : Option (Wrapped (.optional st))) : Slot (.optional st)
   | message {sub : Schema} (m : Option (CanonMsg sub)) : Slot (.message sub)
   | repPacked {st : ScalarTy} (h : st.packable = true) (run : Option (PackedRun st)) :
       Slot (.repeated (.scalar st))
@@ -226,7 +226,8 @@ inductive Slot : FieldTy → Type where
 def Slot.vals {ty : FieldTy} : Slot ty → List Val
   | .scalar none => []
   | .scalar (some w) => [w.val]
-  | .optional w => [w.val]
+  | .optional none => []
+  | .optional (some w) => [w.val]
   | .message none => []
   | .message (some m) => [.message m.val]
   | .repPacked _ none => []
@@ -243,7 +244,9 @@ theorem Slot.vals_canon {ty : FieldTy} (slot : Slot ty) :
       | none => intro v hv; simp [Slot.vals] at hv
       | some w => intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
   | optional w =>
-      intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
+      cases w with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some w => intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
   | message m =>
       cases m with
       | none => intro v hv; simp [Slot.vals] at hv
@@ -284,7 +287,7 @@ theorem Slot.isMulti_of_length {ty : FieldTy} {n : Nat} {rest : Schema} (slot : 
     isMultiField ((n, ty) :: rest) n = true := by
   cases slot with
   | scalar w => cases w <;> simp [Slot.vals] at hlen
-  | optional w => simp [Slot.vals] at hlen
+  | optional w => cases w <;> simp [Slot.vals] at hlen
   | message m => cases m <;> simp [Slot.vals] at hlen
   | repPacked h run => cases run <;> simp [Slot.vals] at hlen
   | repUnpacked h es =>
@@ -482,6 +485,203 @@ theorem Host.encode_ok : (st : ScalarTy) → (x : Host st) → SVal.ok st (Host.
   | .uvarint, n => by
       simp [Host.encode, SVal.ok, ScalarTy.cls, ScalarTy.inRange]
 
+/-! ### Decoding host scalar values -/
+
+/-- The proto3 default value of a scalar type.  An absent plain scalar field
+means this value; it is also what `Host.decode` produces for the encodings of
+absent fields. -/
+def Host.default : (st : ScalarTy) → Host st
+  | .int32 => (0 : Int32) | .int64 => (0 : Int64)
+  | .uint32 => (0 : UInt32) | .uint64 => (0 : UInt64)
+  | .sint32 => (0 : Int32) | .sint64 => (0 : Int64)
+  | .fixed32 => (0 : UInt32) | .fixed64 => (0 : UInt64)
+  | .sfixed32 => (0 : UInt32) | .sfixed64 => (0 : UInt64)
+  | .bool => (false : Bool) | .enum => (0 : Int32)
+  | .string => ("" : String) | .bytes => (ByteArray.empty : Bytes)
+  | .uvarint => (0 : Nat)
+
+private def decU32 (v : Nat) : Option UInt32 :=
+  if h : v < 2 ^ 32 then some (UInt32.ofNatLT v h) else none
+
+private def decU64 (v : Nat) : Option UInt64 :=
+  if h : v < 2 ^ 64 then some (UInt64.ofNatLT v h) else none
+
+private def decI32 (v : Nat) : Option Int32 :=
+  if v < 2 ^ 31 then some (Int32.ofNat v)
+  else if 2 ^ 64 - 2 ^ 31 ≤ v ∧ v < 2 ^ 64 then some (Int32.ofInt ((v : Int) - 2 ^ 64))
+  else none
+
+private def decI64 (v : Nat) : Option Int64 :=
+  if v < 2 ^ 63 then some (Int64.ofNat v)
+  else if 2 ^ 64 - 2 ^ 63 ≤ v ∧ v < 2 ^ 64 then some (Int64.ofInt ((v : Int) - 2 ^ 64))
+  else none
+
+/-- The inverse of `zigzag` on `Nat`: even values are non-negative originals. -/
+private def unzigzag (v : Nat) : Int :=
+  if v % 2 = 0 then ((v / 2 : Nat) : Int) else -(((v + 1) / 2 : Nat) : Int)
+
+private def decS32 (v : Nat) : Option Int32 :=
+  if v < 2 ^ 32 then some (Int32.ofInt (unzigzag v)) else none
+
+private def decS64 (v : Nat) : Option Int64 :=
+  if v < 2 ^ 64 then some (Int64.ofInt (unzigzag v)) else none
+
+/-- Decode a canonical wire scalar back to its host value.  `none` for a value
+that is not in the canonical range of the scalar type, or whose value tag does
+not match the type. -/
+def Host.decode : (st : ScalarTy) → SVal → Option (Host st)
+  | .int32, .n v => decI32 v
+  | .int64, .n v => decI64 v
+  | .uint32, .n v => decU32 v
+  | .uint64, .n v => decU64 v
+  | .sint32, .n v => decS32 v
+  | .sint64, .n v => decS64 v
+  | .fixed32, .n v => decU32 v
+  | .fixed64, .n v => decU64 v
+  | .sfixed32, .n v => decU32 v
+  | .sfixed64, .n v => decU64 v
+  | .bool, .n v => if v = 0 then some false else if v = 1 then some true else none
+  | .enum, .n v => decI32 v
+  | .string, .s b => String.fromUTF8? b
+  | .bytes, .s b => some b
+  | .uvarint, .n v => some v
+  | _, _ => none
+
+theorem fromUTF8?_toUTF8 (s : String) : String.fromUTF8? s.toUTF8 = some s := by
+  unfold String.fromUTF8?
+  have h : s.toUTF8.IsValidUTF8 := s.isValidUTF8
+  simp only [h, ↓reduceDIte]
+  congr 1
+
+private theorem decU32_encode (x : UInt32) : decU32 x.toNat = some x := by
+  unfold decU32
+  have h : x.toNat < 2 ^ 32 := by simpa [UInt32.size] using UInt32.toNat_lt x
+  simp [h]
+
+private theorem decU64_encode (x : UInt64) : decU64 x.toNat = some x := by
+  unfold decU64
+  have h : x.toNat < 2 ^ 64 := by simpa [UInt64.size] using UInt64.toNat_lt x
+  simp [h]
+
+private theorem decI32_encode (x : Int32) : decI32 (signExt64 x.toInt) = some x := by
+  have hlo := int32_lo x
+  have hhi := x.toInt_lt
+  unfold decI32 signExt64
+  by_cases h : x.toInt < 0
+  · simp only [h, ↓reduceIte]
+    have hge : 0 ≤ x.toInt + 2 ^ 64 := by omega
+    have hcast : (((x.toInt + 2 ^ 64).toNat : Nat) : Int) = x.toInt + 2 ^ 64 :=
+      Int.toNat_of_nonneg hge
+    have h1 : ¬ ((x.toInt + 2 ^ 64).toNat : Nat) < 2 ^ 31 := by omega
+    have h2 : 2 ^ 64 - 2 ^ 31 ≤ (x.toInt + 2 ^ 64).toNat ∧
+        (x.toInt + 2 ^ 64).toNat < 2 ^ 64 := by omega
+    simp only [h1, h2, and_self, ↓reduceIte]
+    congr 1
+    apply Int32.toInt_inj.1
+    rw [Int32.toInt_ofInt_of_le (by omega) (by omega)]
+    omega
+  · simp only [h, ↓reduceIte]
+    have hcast : ((x.toInt.toNat : Nat) : Int) = x.toInt :=
+      Int.toNat_of_nonneg (by omega)
+    have h2 : x.toInt.toNat < 2 ^ 31 := by omega
+    simp only [h2, ↓reduceIte]
+    congr 1
+    apply Int32.toInt_inj.1
+    rw [Int32.toInt_ofNat_of_lt h2]
+    omega
+
+private theorem decI64_encode (x : Int64) : decI64 (signExt64 x.toInt) = some x := by
+  have hlo := int64_lo x
+  have hhi := x.toInt_lt
+  unfold decI64 signExt64
+  by_cases h : x.toInt < 0
+  · simp only [h, ↓reduceIte]
+    have hge : 0 ≤ x.toInt + 2 ^ 64 := by omega
+    have hcast : (((x.toInt + 2 ^ 64).toNat : Nat) : Int) = x.toInt + 2 ^ 64 :=
+      Int.toNat_of_nonneg hge
+    have h1 : ¬ ((x.toInt + 2 ^ 64).toNat : Nat) < 2 ^ 63 := by omega
+    have h2 : 2 ^ 64 - 2 ^ 63 ≤ (x.toInt + 2 ^ 64).toNat ∧
+        (x.toInt + 2 ^ 64).toNat < 2 ^ 64 := by omega
+    simp only [h1, h2, and_self, ↓reduceIte]
+    congr 1
+    apply Int64.toInt_inj.1
+    rw [Int64.toInt_ofInt_of_le (by omega) (by omega)]
+    omega
+  · simp only [h, ↓reduceIte]
+    have hcast : ((x.toInt.toNat : Nat) : Int) = x.toInt :=
+      Int.toNat_of_nonneg (by omega)
+    have h2 : x.toInt.toNat < 2 ^ 63 := by omega
+    simp only [h2, ↓reduceIte]
+    congr 1
+    apply Int64.toInt_inj.1
+    rw [Int64.toInt_ofNat_of_lt h2]
+    omega
+
+private theorem unzigzag_zigzag (i : Int) : unzigzag (zigzag i) = i := by
+  unfold unzigzag zigzag
+  by_cases h : i < 0
+  · simp only [h, ↓reduceIte]
+    have hpos : 0 ≤ -2 * i - 1 := by omega
+    have hcast : ((((-2 * i - 1).toNat : Nat)) : Int) = -2 * i - 1 :=
+      Int.toNat_of_nonneg hpos
+    have hodd : ((-2 * i - 1).toNat : Nat) % 2 = 1 := by omega
+    simp only [hodd, Nat.one_ne_zero, ↓reduceIte]
+    have hdiv : ((-2 * i - 1).toNat + 1) / 2 = (-i).toNat := by omega
+    rw [hdiv]
+    have hc : ((((-i).toNat : Nat)) : Int) = -i := Int.toNat_of_nonneg (by omega)
+    omega
+  · simp only [h, ↓reduceIte]
+    have hpos : 0 ≤ 2 * i := by omega
+    have hcast : ((((2 * i).toNat : Nat)) : Int) = 2 * i := Int.toNat_of_nonneg hpos
+    have heven : ((2 * i).toNat : Nat) % 2 = 0 := by omega
+    simp only [heven, ↓reduceIte]
+    have hdiv : ((2 * i).toNat : Nat) / 2 = i.toNat := by omega
+    rw [hdiv]
+    have hc : (((i.toNat : Nat)) : Int) = i := Int.toNat_of_nonneg (by omega)
+    omega
+
+private theorem decS32_encode (x : Int32) : decS32 (zigzag x.toInt) = some x := by
+  have hlo := int32_lo x
+  have hhi := x.toInt_lt
+  have hz : zigzag x.toInt < 2 ^ 32 := by unfold zigzag; split <;> omega
+  unfold decS32
+  simp only [hz, ↓reduceIte]
+  congr 1
+  apply Int32.toInt_inj.1
+  rw [unzigzag_zigzag]
+  exact Int32.toInt_ofInt_of_le (by omega) (by omega)
+
+private theorem decS64_encode (x : Int64) : decS64 (zigzag x.toInt) = some x := by
+  have hlo := int64_lo x
+  have hhi := x.toInt_lt
+  have hz : zigzag x.toInt < 2 ^ 64 := by unfold zigzag; split <;> omega
+  unfold decS64
+  simp only [hz, ↓reduceIte]
+  congr 1
+  apply Int64.toInt_inj.1
+  rw [unzigzag_zigzag]
+  exact Int64.toInt_ofInt_of_le (by omega) (by omega)
+
+/-- Every host value survives an encode/decode round trip: the wire encoding is
+injective on host scalars and `Host.decode` inverts `Host.encode`. -/
+theorem Host.encode_decode : (st : ScalarTy) → (x : Host st) →
+    Host.decode st (Host.encode st x) = some x
+  | .int32, x => decI32_encode x
+  | .int64, x => decI64_encode x
+  | .uint32, x => decU32_encode x
+  | .uint64, x => decU64_encode x
+  | .sint32, x => decS32_encode x
+  | .sint64, x => decS64_encode x
+  | .fixed32, x => decU32_encode x
+  | .fixed64, x => decU64_encode x
+  | .sfixed32, x => decU32_encode x
+  | .sfixed64, x => decU64_encode x
+  | .bool, b => by cases b <;> rfl
+  | .enum, x => decI32_encode x
+  | .string, s => fromUTF8?_toUTF8 s
+  | .bytes, b => rfl
+  | .uvarint, n => rfl
+
 /-! ### User-facing slot constructors -/
 
 namespace Slot
@@ -517,11 +717,19 @@ def uvarint (n : Nat) : Slot (.scalar .uvarint) := ofHost (st := .uvarint) n
 /-- An absent plain scalar field. -/
 def absent {st : ScalarTy} : Slot (.scalar st) := .scalar none
 
-/-- `optional` scalar slot: the value is always present, defaults included. -/
+/-- A present `optional` scalar slot: defaults included. -/
 def opt {st : ScalarTy} (x : Host st) : Slot (.optional st) :=
-  .optional ⟨.scalar (Host.encode st x), by
+  .optional (some ⟨.scalar (Host.encode st x), by
     simp only [canonField]
-    exact Host.encode_ok st x⟩
+    exact Host.encode_ok st x⟩)
+
+/-- An absent `optional` scalar field: no entry is emitted. -/
+def absentOpt {st : ScalarTy} : Slot (.optional st) := .optional none
+
+/-- An `optional` scalar slot from an `Option`: `none` means absent. -/
+def ofOption {st : ScalarTy} : Option (Host st) → Slot (.optional st)
+  | none => .optional none
+  | some x => opt (st := st) x
 
 /-- A nested message slot. -/
 def msg {sub : Schema} (m : CanonMsg sub) : Slot (.message sub) := .message (some m)
@@ -561,6 +769,12 @@ def repEnum (xs : List Int32) : Slot (.repeated (.scalar .enum)) := ofPacked rfl
 def repUvarint (xs : List Nat) : Slot (.repeated (.scalar .uvarint)) := ofPacked rfl xs
 def repString (xs : List String) : Slot (.repeated (.scalar .string)) := ofUnpacked rfl xs
 def repBytes (xs : List Bytes) : Slot (.repeated (.scalar .bytes)) := ofUnpacked rfl xs
+
+/-- A repeated scalar slot, packed or unpacked according to the scalar type. -/
+def ofScalarList {st : ScalarTy} (xs : List (Host st)) : Slot (.repeated (.scalar st)) :=
+  match h : st.packable with
+  | true => ofPacked h xs
+  | false => ofUnpacked h xs
 
 /-- A repeated nested-message slot (one entry per element). -/
 def ofMessages {sub : Schema} (ms : List (CanonMsg sub)) : Slot (.repeated (.message sub)) :=

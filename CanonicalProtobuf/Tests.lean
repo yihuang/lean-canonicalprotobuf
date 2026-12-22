@@ -15,6 +15,8 @@ import CanonicalProtobuf.Bijection
 import CanonicalProtobuf.Equality
 import CanonicalProtobuf.Build
 import CanonicalProtobuf.SchemaMacro
+import CanonicalProtobuf.Proto
+import CanonicalProtobuf.ProtoMsg
 import CanonicalProtobuf.Wire
 
 namespace CanonicalProto
@@ -312,5 +314,177 @@ def bobBuilt : CanonicalMsg personSchema :=
   (encodeMsg sint32Schema
       (Struct.toMsg (.cons (.sint32 150) .nil : Struct [(1, .scalar .sint32)]))
     == bytes [0x08, 0xac, 0x02])
+
+/-! ### `proto_msg`: hand-written structures with protobuf metadata
+
+The structure is an ordinary Lean declaration; `proto_msg` supplies field numbers
+and (where the host type is ambiguous) the proto scalar type. -/
+
+structure FriendRec where
+  name : String := ""
+  id   : Int32  := 0
+  deriving Inhabited
+
+proto_msg FriendRec where
+  name = 1
+  id   = 2
+
+structure PersonRec where
+  name   : String           := ""
+  id     : Int32            := 0
+  scores : List UInt32      := []
+  email  : Option String    := none
+  friend : Option FriendRec := none
+
+proto_msg PersonRec where
+  name   = 1
+  id     = 2
+  scores = 3
+  email  = 4
+  friend = 5
+
+/-- The schema `proto_msg PersonRec` is expected to produce. -/
+private def personRecSchema : Schema :=
+  [(1, .scalar .string), (2, .scalar .int32), (3, .repeated (.scalar .uint32)),
+   (4, .optional .string), (5, .message friendSchema.fields)]
+
+def aliceRec : PersonRec :=
+  { name := "Al", id := 42, scores := [1, 300], email := none, friend := none }
+
+#eval check "proto_msg: generated schema matches the expected schema"
+  (PersonRec.schema.fields == personRecSchema)
+#eval check "proto_msg: schema equals the hand-written schema (same codec)"
+  (encode PersonRec.schema (build PersonRec.schema (PersonRec.instProto.toStruct aliceRec)) ==
+    Proto.toBytes aliceRec)
+#eval check "proto_msg: record encodes to the expected bytes"
+  (Proto.toBytes aliceRec ==
+    bytes [0x0a, 0x02, 0x41, 0x6c, 0x10, 0x2a, 0x1a, 0x03, 0x01, 0xac, 0x02])
+
+def bobRec : PersonRec :=
+  { name := "Bob", email := some "", friend := some { name := "Bo", id := 7 } }
+
+#eval check "proto_msg: nested message and optional presence encode"
+  (Proto.toBytes bobRec ==
+    bytes [0x0a, 0x03, 0x42, 0x6f, 0x62, 0x22, 0x00, 0x2a, 0x06, 0x0a, 0x02, 0x42, 0x6f, 0x10, 0x07])
+
+private def checkAlice (o : Option PersonRec) : Bool :=
+  match o with
+  | none => false
+  | some v =>
+      v.name == "Al" && v.id == 42 && v.scores == [1, 300] &&
+      v.email == none && v.friend.isNone
+
+private def checkBob (o : Option PersonRec) : Bool :=
+  match o with
+  | none => false
+  | some v =>
+      v.name == "Bob" && v.id == 0 && v.scores == [] && v.email == some "" &&
+      match v.friend with
+      | some f => f.name == "Bo" && f.id == 7
+      | none => false
+
+#eval check "proto_msg: record round-trips"
+  (checkAlice (Proto.ofBytes (α := PersonRec) (Proto.toBytes aliceRec)))
+#eval check "proto_msg: optional empty string keeps its presence; message defaults decode"
+  (checkBob (Proto.ofBytes (α := PersonRec) (Proto.toBytes bobRec)))
+#eval check "proto_msg: default record encodes to the empty message"
+  (Proto.toBytes (α := PersonRec) {} == bytes [] && (Proto.toBytes (α := FriendRec) {}).isEmpty)
+#eval check "proto_msg: strict decoding rejects non-canonical bytes"
+  ((Proto.ofBytes (α := PersonRec) (bytes [0x10, 0x80, 0x00])).isNone)
+
+/-! A bare (non-`Option`) message field: encoded as always present, decoded
+from an absent field as its default value. -/
+
+structure BarePerson where
+  name   : String    := ""
+  friend : FriendRec := {}
+
+proto_msg BarePerson where
+  name   = 1
+  friend = 2
+
+#eval check "proto_msg: bare message field schema"
+  (BarePerson.schema.fields == [(1, .scalar .string), (2, .message friendSchema.fields)])
+#eval check "proto_msg: bare message field is always written, even when default"
+  (Proto.toBytes (α := BarePerson) {} == bytes [0x12, 0x00] &&
+   Proto.toBytes (α := BarePerson) { name := "a" }
+     == bytes [0x0a, 0x01, 0x61, 0x12, 0x00])
+
+private def checkBare (o : Option BarePerson) (name fname : String) : Bool :=
+  match o with
+  | none => false
+  | some v => v.name == name && v.friend.name == fname && v.friend.id == 0
+
+#eval check "proto_msg: absent bare message field decodes to the default value"
+  (checkBare (Proto.ofBytes (α := BarePerson) (bytes [0x0a, 0x01, 0x61])) "a" "" &&
+   checkBare (Proto.ofBytes (α := BarePerson) (bytes [0x12, 0x03, 0x0a, 0x01, 0x62])) "" "b")
+#eval check "proto_msg: bare message field round-trips"
+  (checkBare (Proto.ofBytes (α := BarePerson)
+      (Proto.toBytes (α := BarePerson) { name := "a" })) "a" "" &&
+   checkBare (Proto.ofBytes (α := BarePerson)
+      (Proto.toBytes (α := BarePerson) { friend := { name := "b" } })) "" "b")
+
+structure ShuffledRec where
+  second : UInt32 := 0
+  first  : String := ""
+
+proto_msg ShuffledRec where
+  second = 2
+  first  = 1
+
+#eval check "proto_msg: declaration order need not match field numbers"
+  (ShuffledRec.schema.fields == [(1, .scalar .string), (2, .scalar .uint32)])
+#eval check "proto_msg: fields are emitted in number order"
+  (Proto.toBytes (α := ShuffledRec) { second := 5, first := "a" }
+    == bytes [0x0a, 0x01, 0x61, 0x10, 0x05])
+
+structure ScalarRec where
+  z   : Int32 := 0
+  b   : Bool  := false
+  raw : Bytes := ByteArray.empty
+  n   : Nat   := 0
+
+proto_msg ScalarRec where
+  z   = 1 as sint32
+  b   = 2
+  raw = 3
+  n   = 4
+
+#eval check "proto_msg: `as` overrides the default scalar type"
+  (ScalarRec.schema.fields ==
+    [(1, .scalar .sint32), (2, .scalar .bool), (3, .scalar .bytes), (4, .scalar .uvarint)])
+#eval check "proto_msg: sint32 override zigzags and round-trips"
+  (Proto.toBytes (α := ScalarRec) { z := -1, b := true, raw := bytes [0xde], n := 300 }
+      == bytes [0x08, 0x01, 0x10, 0x01, 0x1a, 0x01, 0xde, 0x20, 0xac, 0x02] &&
+    match Proto.ofBytes (α := ScalarRec)
+        (Proto.toBytes (α := ScalarRec) { z := -150, b := true, raw := bytes [0xde], n := 300 }) with
+    | some v => v.z.toInt == -150 && v.b && v.raw.toList == [0xde] && v.n == 300
+    | none => false)
+
+structure TagRec where
+  k : String := ""
+
+proto_msg TagRec where
+  k = 1
+
+structure DocRec where
+  tags  : List String := []
+  items : List TagRec := []
+  opt   : Option Int32 := none
+
+proto_msg DocRec where
+  tags  = 1
+  items = 2
+  opt   = 3
+
+private def showDocRec : Option DocRec → String
+  | none => "none"
+  | some v => s!"{v.tags}/{v.items.map (fun t => t.k)}/{v.opt.map (·.toInt)}"
+
+#eval check "proto_msg: repeated strings and messages round-trip"
+  (showDocRec (Proto.ofBytes (α := DocRec)
+      (Proto.toBytes (α := DocRec)
+        { tags := ["x", "y"], items := [{ k := "a" }, { k := "b" }], opt := some 0 }))
+    == "[x, y]/[a, b]/(some 0)")
 
 end CanonicalProto

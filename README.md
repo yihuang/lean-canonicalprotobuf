@@ -29,7 +29,9 @@ CanonicalProtobuf/
   Build.lean       correct-by-construction message builder (`Struct`, `Slot`, `build`)
   SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
   SchemaMacro.lean   the `schema%` term notation
-  Tests.lean       58 build-time checks (round trips, rejections, parsing, building)
+  Proto.lean        the `Proto` class: `toBytes`/`ofBytes` on user message types
+  ProtoMsg.lean     the `proto_msg` command: protobuf metadata for a Lean structure
+  Tests.lean       75 build-time checks (round trips, rejections, parsing, building)
 ```
 
 ## Why canonical, not merely deterministic
@@ -151,6 +153,66 @@ Unsupported constructs fail with an error: imports, maps, `oneof`, groups,
 extensions, `required`, proto2 sources, and `[packed = false]` (canonical
 repeated scalars are always packed).
 
+## Messages as Lean structures: `proto_msg`
+
+The lower-level API hands you `Struct`/`Slot` terms to fill in by position.  For
+ordinary use, write an ordinary Lean structure and attach the protobuf metadata
+that a structure cannot express — the field numbers, and the proto scalar type
+where the host type is ambiguous — with `proto_msg`:
+
+```lean
+structure Friend where
+  name : String := ""
+  id   : Int32  := 0
+
+structure Person where
+  name   : String        := ""
+  id     : Int32         := 0
+  scores : List UInt32   := []
+  email  : Option String := none
+  friend : Option Friend := none
+
+proto_msg Friend where
+  name = 1
+  id   = 2
+
+proto_msg Person where
+  name   = 1
+  id     = 2 as sint32      -- int32 / sint32 / sfixed32 all have host type Int32
+  scores = 3
+  email  = 4
+  friend = 5
+
+def alice : Person := { name := "Al", id := 42, scores := [1, 300] }
+
+#eval Person.schema                       -- [(1, .scalar .string), (2, .scalar .sint32), ...]
+#eval Proto.toBytes alice                 -- the canonical bytes
+#eval Proto.ofBytes (α := Person) (Proto.toBytes alice)   -- some alice
+```
+
+The field *shape* comes from its type: `T` (a host scalar type) is a plain
+scalar, `Option T` an `optional` scalar, `Option β` a nested message, `List T`
+a repeated scalar, `List β` a repeated message.  A bare `β` (with a `Proto`
+instance and an `Inhabited` instance) is also a nested message; it cannot
+represent absence, so it is always written (even when it is the empty message)
+and an absent field decodes to `Inhabited.default β` — use `Option β` when the
+absent field and the empty message must stay distinguishable.  Every structure
+field must be listed in `proto_msg`; numbers are sorted, so a structure's
+declaration order need not match its field numbers.  Proof-carrying or
+dependent fields, type parameters, `extends`, and types that are neither host
+scalars nor `Option`/`List`/bare of a `Proto` type are rejected at elaboration
+time.
+
+`proto_msg` adds `Person.schema : CanonicalSchema` (the wire contract) and an
+instance of the `Proto` class (`schema`, `toStruct : α → Struct schema.fields`,
+`ofMsg : Msg → Option α`).  Encoding goes through the same `Struct`/`build`
+path, so `Struct.toMsg_canon` still discharges canonicity and the generated
+`toStruct` carries no proof obligation; the generic `Proto.toBytes`/
+`Proto.ofBytes` are thin wrappers over `encode`/`decode`.  Decoding goes the
+other way: `Host.decode` inverts `Host.encode` (`Host.encode_decode`) and the
+generated `ofMsg` reads each field by number, filling absent plain scalars
+with their proto3 default.
+
 ## The verified interface
 
 The codec is presented in layers, so that the proofs can talk about the codec
@@ -217,8 +279,12 @@ sharing its number, and a packed run as one `.repeated` entry.
 ## Scope
 
 This is a codec model, not a protobuf compiler: schemas can be written either
-as Lean values or in the proto3 source syntax above, but there is no code
-generation and no JSON/text format.
+as Lean values, in the proto3 source syntax above, or attached to a hand-written
+Lean structure with `proto_msg`.  The last of these is the only thing that emits
+declarations, and it emits just the schema definition and the `Proto` instance
+for a structure you wrote yourself — never the message type, so names,
+docstrings and field types stay hand-written Lean.  There is no `.proto` to
+structure generator, and no JSON/text format.
 
 Deliberately out of scope:
 
@@ -343,7 +409,7 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Tests.lean` runs 58 checks at compile time; a failing check fails the build.
+`Tests.lean` runs 75 checks at compile time; a failing check fails the build.
 It is part of the library target (`globs` in `lakefile.toml`) but is not
 imported by `CanonicalProtobuf`, so `import CanonicalProtobuf` neither exposes
 the fixtures nor runs `#eval`.
