@@ -28,10 +28,10 @@ CanonicalProtobuf/
   Bijection.lean   `encode`/`decode` on canonical messages; the bijection
   Build.lean       correct-by-construction message builder (`Struct`, `Slot`, `build`)
   SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
-  SchemaMacro.lean   the `schema%` term notation
+  SchemaMacro.lean   the `schema%` command: proto3 source -> structure + schema + `Proto`
   Proto.lean        the `Proto` class: `toBytes`/`ofBytes` on user message types
   ProtoMsg.lean     the `proto_msg` command: protobuf metadata for a Lean structure
-  Tests.lean       75 build-time checks (round trips, rejections, parsing, building)
+  Tests.lean       77 build-time checks (round trips, rejections, parsing, building)
 ```
 
 ## Why canonical, not merely deterministic
@@ -86,46 +86,33 @@ def alice : Msg :=
 (`bytes : List Nat → Bytes` is a convenience from `Wire.lean`; `Bytes` is
 Lean's `ByteArray`.)
 
-The same schema can be written directly in proto3 source syntax:
+The same schema can be written directly in proto3 source syntax; `schema%`
+declares a Lean structure per message together with its `CanonicalSchema` and
+its `Proto` instance:
 
 ```lean
-def userSchema : CanonicalSchema := schema% "
+schema% "
   message User {
     string          name   = 1;
     int32           id     = 2;
     repeated uint32 scores = 3;
   }
 "
+-- declares `structure User`, `User.schema : CanonicalSchema`, `Proto User`
+
+#eval Proto.toBytes (α := User) { name := "al", id := 7, scores := [1, 300] }
+#eval (Proto.ofBytes (α := User) (Proto.toBytes (α := User) { name := "al", id := 7, scores := [1, 300] })
+         : Option User)
 ```
 
-`schema% "..."` parses a source with a single top-level message;
-`schema% User "..."` selects a named message when the source declares several.
-`schema%` returns a `CanonicalSchema`, a schema bundled with its well-formedness
-proof.  The parser is also available as a function: `parseSchema (src : String)`
-and `parseMessage (src : String) (name : String)` return
+See "Messages from proto3 source: `schema%`" below.  If you only want a
+`CanonicalSchema` value without generating declarations, the parser is also
+available as a function: `parseSchema (src : String)` and
+`parseMessage (src : String) (name : String)` return
 `Except String CanonicalSchema`.  The public encoder, decoder and canonicity
 predicate take `CanonicalSchema`; the well-formedness constraint is part of the
 type rather than a re-checked side condition.  Use `s.fields` to get the
 underlying raw `Schema` for low-level interop.
-
-A type name that is not declared in the source is resolved as a Lean identifier
-of type `CanonicalSchema`, so an existing schema can be reused as a nested
-message type:
-
-```lean
-def peopleSchema : CanonicalSchema := schema% "
-  message People {
-    repeated personSchema people = 1;
-  }
-"
-```
-
-Resolution happens in the current Lean scope, so local `CanonicalSchema` variables
-work too (`def wrap (s : CanonicalSchema) := schema% "message M { s payload = 1; }"`).
-An unresolved name that is not a `CanonicalSchema` is reported at the `schema%`
-term.  The pure `parseSchema`/`parseMessage` functions require self-contained
-sources and reject external references; `parseSchemaExpr`/`parseMessageExpr`
-expose the unresolved `SchemaExpr` (with `.external` nodes) for tooling.
 
 ## Schema source syntax
 
@@ -136,8 +123,8 @@ that the codec can represent.  It supports:
   statements (accepted and ignored);
 * `message` declarations, including nested `message` and `enum` declarations,
   with forward references and lexical type lookup (innermost scope first);
-* undeclared type names as references to existing Lean `CanonicalSchema` values
-  (in the `schema%` notation; the pure functions reject them);
+* undeclared type names as references to existing Lean types with a `Proto`
+  instance (in the `schema%` command; the pure schema functions reject them);
 * fields of scalar type, message type, or enum type (`enum` becomes the
   `int32`-range varint scalar `.enum`);
 * `repeated`, `optional` (scalars and enums), and plain labels;
@@ -152,6 +139,43 @@ numbers or names, out-of-range numbers, unknown types, recursive message types
 Unsupported constructs fail with an error: imports, maps, `oneof`, groups,
 extensions, `required`, proto2 sources, and `[packed = false]` (canonical
 repeated scalars are always packed).
+
+## Messages from proto3 source: `schema%`
+
+`schema% "..."` parses a proto3 source and declares, for every message in it:
+
+* a `structure` with the proto field names, host-typed fields and proto3 default
+  values: `string` → `String`, `bytes` → `Bytes`, `int32`/`sint32` → `Int32`,
+  `uint32`/`fixed32`/`sfixed32` → `UInt32` (and the 64-bit counterparts),
+  `bool` → `Bool`, `enum` → `Int32`; `repeated T` → `List …`, `optional int32`
+  → `Option Int32`, and message fields → `Option M`.  The structure derives
+  `Repr, Inhabited`;
+* `Name.schema : CanonicalSchema` and the `Proto Name` instance — the same
+  declarations `proto_msg` adds, so `Proto.toBytes`/`Proto.ofBytes` apply.
+
+Nested messages become structures under the enclosing message's name
+(`message Outer { message Inner { … } }` declares `Outer.Inner`).  Messages are
+declared in dependency order, so a message may reference one declared later in
+the source.  A type name that is not declared in the source is resolved as a
+Lean type in scope that has a `Proto` instance (it must also be `Repr` and
+`Inhabited`), so generated structures and hand-written `proto_msg` structures
+compose:
+
+```lean
+schema% "
+  message People { repeated User people = 1; }
+"
+```
+
+Enums become the `int32`-range varint scalar `.enum` (their field type is
+`Int32`).  Recursive message types, `optional` message fields, maps, `oneof`,
+groups, imports, `required`, proto2 sources and `[packed = false]` are rejected
+at elaboration time, as are fields named `schema`/`instProto` (which would
+collide with the generated declarations).
+
+The pure `parseSchema`/`parseMessage` functions require self-contained sources
+and reject external references; `parseSchemaExpr`/`parseMessageExpr` expose the
+unresolved `SchemaExpr` (with `.external` nodes) for tooling.
 
 ## Messages as Lean structures: `proto_msg`
 
@@ -335,10 +359,11 @@ cannot be constructed, which removes whole families of impossible cases from
 the encoder/decoder proofs.  The remaining well-formedness constraints
 (positive, bounded, strictly increasing field numbers, recursively well-formed
 nested messages) are collected in `CanonicalSchema`, which bundles a schema
-with a proof of `Schema.wf`.  Both schema frontends (`schema%` and
-`parseSchema`/`parseMessage`) return it, external schema references in `schema%`
-must themselves be `CanonicalSchema`s, and the public codec API takes
-`CanonicalSchema`, so callers do not re-check well-formedness.  The recursive
+with a proof of `Schema.wf`.  `parseSchema`/`parseMessage` return it directly,
+`schema%` declares a structure together with its `CanonicalSchema` (and
+`Proto` instance), external type references in `schema%` must have `Proto`
+instances, and the public codec API takes `CanonicalSchema`, so callers do not
+re-check well-formedness.  The recursive
 core proofs still work on the underlying `Schema` (nested fields store raw
 schemas in `FieldTy.message`/`ElemTy.message`), which is why the raw engine
 functions carry explicit `Raw` names.
@@ -409,7 +434,7 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Tests.lean` runs 75 checks at compile time; a failing check fails the build.
+`Tests.lean` runs 77 checks at compile time; a failing check fails the build.
 It is part of the library target (`globs` in `lakefile.toml`) but is not
 imported by `CanonicalProtobuf`, so `import CanonicalProtobuf` neither exposes
 the fixtures nor runs `#eval`.

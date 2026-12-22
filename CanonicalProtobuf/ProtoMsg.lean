@@ -284,9 +284,10 @@ private def mkDef (name : Name) (type value : Expr) : Declaration :=
     hints := .regular 1
     safety := .safe }
 
-/-- Elaborate the terms for a `proto_msg` and add the `schema` definition and
-the `Proto` instance. -/
-private def runProtoMsg (structName : Name) (nums : Array (Name × Nat × Option ScalarTy)) :
+/-- Add `structName.schema` and the `Proto` instance for an existing structure,
+from field numbers and optional proto scalar-type overrides.  This is the work
+behind `proto_msg`; `schema%` also calls it after generating the structures. -/
+def addProtoMsg (structName : Name) (nums : Array (Name × Nat × Option ScalarTy)) :
     CommandElabM Unit := do
   let schemaName : Name := Name.str structName "schema"
   let instName : Name := Name.str structName "instProto"
@@ -410,7 +411,7 @@ private def elabProtoMsg : CommandElab := fun stx => do
         unless nums.any (fun p => p.1 == fn) do
           throwError "proto_msg: field '{fn}' of '{structName}' has no number; every field must \
             be listed in `proto_msg`"
-      runProtoMsg structName nums
+      addProtoMsg structName nums
   | _ => throwError "proto_msg: malformed command"
 
 end CanonicalProto

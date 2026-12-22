@@ -159,78 +159,113 @@ def tagSchema : CanonicalSchema := ⟨[(1, .repeated (.scalar .string))], by dec
 #eval check "repeated string is canonical"
   (canonMsg tagSchema [(1, .scalar (.s al))])
 
-/-! ### Schema source syntax -/
+/-! ### Schema source syntax (`schema%`)
 
-def personSource : CanonicalSchema := schema% Person "
+`schema% "..."` declares, for every message in the source, a Lean structure
+with the proto field names, host-typed fields and proto3 default values, plus
+`Name.schema` and the `Proto` instance. -/
+
+schema% "
   message Friend { string name = 1; int32 id = 2; }
   message Person {
     string          name   = 1;
     int32           id     = 2;
     repeated uint32 scores = 3;
-    string          email  = 4;
+    optional string email  = 4;
     Friend          friend = 5;
     repeated string tags   = 6;
   }
 "
 
-#eval check "schema source: multi-message root selection"
-  (personSource.fields == personSchema.fields)
-#eval check "schema source: parsed schema encodes person"
-  (encodeMsg personSource person1 == person1Bytes)
-#eval check "schema source: single message with optional"
-  ((schema% "message M { optional int32 age = 1; }").fields == optInt32.fields)
-#eval check "schema source: fields are sorted by number"
-  ((schema% "message M { int32 b = 2; string a = 1; }").fields ==
-    [(1, .scalar .string), (2, .scalar .int32)])
-#eval check "schema source: nested message declaration"
-  ((schema% "
-     message Outer {
-       message Inner { string s = 1; }
-       Inner inner = 1;
-     }
-   ").fields == [(1, .message ([(1, .scalar .string)] : Schema))])
-#eval check "schema source: enum is an int32-range varint scalar"
-  ((schema% "
-     enum Color { NONE = 0; RED = 1; }
-     message M { Color color = 1; }
-   ").fields == [(1, .scalar .enum)])
-#eval check "schema source: repeated scalar is one packed entry"
-  ((schema% "message M { repeated uint32 xs = 1; }").fields ==
-    [(1, .repeated (.scalar .uint32))])
-#eval check "schema source: comments and package/syntax are accepted"
-  ((schema% "
-     // line comment
-     syntax = \"proto3\";
-     package demo.deep;
-     /* block
-        comment */
-     message M { string s = 1; reserved 2, 3 to 5; }
-   ").fields == [(1, .scalar .string)])
+#eval check "schema%: generated schema matches the hand-written schema"
+  (Person.schema.fields ==
+    [(1, .scalar .string), (2, .scalar .int32), (3, .repeated (.scalar .uint32)),
+     (4, .optional .string), (5, .message friendSchema.fields),
+     (6, .repeated (.scalar .string))])
+#eval check "schema%: generated schema encodes the hand-written message"
+  (encodeMsg Person.schema person1 == person1Bytes)
+#eval check "schema%: generated structure encodes to the same bytes"
+  (Proto.toBytes (α := Person)
+     { name := "Al", id := 42, scores := [1, 300], tags := ["x", "y"] }
+    == person1Bytes)
+#eval check "schema%: generated structure has proto3 defaults"
+  (({} : Person).name == "" && ({} : Person).id == 0 && ({} : Person).scores == [] &&
+   ({} : Person).email == none && ({} : Person).friend.isNone && ({} : Person).tags == [])
 
-def peopleFromSource : CanonicalSchema := schema% "
-  message People {
-    repeated personSchema people = 1;
+schema% "message OptMsg { optional int32 age = 1; }"
+#eval check "schema%: optional scalar becomes Option; None is absent, some 0 is present"
+  (OptMsg.schema.fields == optInt32.fields &&
+   Proto.toBytes (α := OptMsg) { age := some 0 } == bytes [0x08, 0x00] &&
+   Proto.toBytes (α := OptMsg) {} == bytes [])
+
+schema% "message SortedMsg { int32 b = 2; string a = 1; }"
+#eval check "schema%: fields are sorted by number"
+  (SortedMsg.schema.fields == [(1, .scalar .string), (2, .scalar .int32)] &&
+   Proto.toBytes (α := SortedMsg) { a := "x", b := 1 }
+     == bytes [0x0a, 0x01, 0x78, 0x10, 0x01])
+
+schema% "
+  message Outer {
+    message Inner { string s = 1; }
+    Inner inner = 1;
   }
 "
+#eval check "schema%: nested message becomes a nested structure"
+  (Outer.schema.fields == [(1, .message ([(1, .scalar .string)] : Schema))] &&
+   Outer.Inner.schema.fields == [(1, .scalar .string)] &&
+   Proto.toBytes (α := Outer) { inner := some { s := "x" } }
+     == bytes [0x0a, 0x03, 0x0a, 0x01, 0x78])
 
-#eval check "schema source: external CanonicalSchema as a field type"
-  (peopleFromSource.fields == [(1, .repeated (.message personSchema.fields))])
-#eval check "schema source: external schema inside a nested declaration"
-  ((schema% "
-     message Outer {
-       message Inner { friendSchema friend = 1; }
-       repeated Inner items = 1;
-     }
-   ").fields == [(1, .repeated (.message [(1, .message friendSchema.fields)]))])
-
-def wrapSchema (s : CanonicalSchema) : CanonicalSchema := schema% "
-  message Wrapper { s payload = 1; }
+schema% "
+  enum Color { NONE = 0; RED = 1; }
+  message EnumMsg { Color color = 1; }
 "
+#eval check "schema%: enum is an int32-range varint scalar"
+  (EnumMsg.schema.fields == [(1, .scalar .enum)] &&
+   Proto.toBytes (α := EnumMsg) { color := 1 } == bytes [0x08, 0x01])
 
-#eval check "schema source: local CanonicalSchema parameter is resolved"
-  ((wrapSchema friendSchema).fields == [(1, .message friendSchema.fields)])
-#eval check "schema source: external schema round-trips through the encoder"
-  (roundtrip peopleFromSource [(1, .message [(1, .scalar (.s al)), (2, .scalar (.n 42))])])
+schema% "message RepMsg { repeated uint32 xs = 1; }"
+#eval check "schema%: repeated scalar is one packed entry"
+  (RepMsg.schema.fields == [(1, .repeated (.scalar .uint32))] &&
+   Proto.toBytes (α := RepMsg) { xs := [1, 300] } == bytes [0x0a, 0x03, 0x01, 0xac, 0x02])
+
+schema% "
+  // line comment
+  syntax = \"proto3\";
+  package demo.deep;
+  /* block
+     comment */
+  message CmtMsg { string s = 1; reserved 2, 3 to 5; }
+"
+#eval check "schema%: comments and package/syntax are accepted"
+  (CmtMsg.schema.fields == [(1, .scalar .string)])
+
+schema% "
+  message HolderMsg { ItemMsg item = 1; }
+  message ItemMsg { string s = 1; }
+"
+#eval check "schema%: forward references are declared in dependency order"
+  (HolderMsg.schema.fields == [(1, .message [(1, .scalar .string)])] &&
+   Proto.toBytes (α := HolderMsg) { item := some { s := "x" } }
+     == bytes [0x0a, 0x03, 0x0a, 0x01, 0x78])
+
+schema% "message People { repeated Friend people = 1; }"
+#eval check "schema%: external Lean type with a Proto instance as a field type"
+  (People.schema.fields == [(1, .repeated (.message Friend.schema.fields))])
+#eval check "schema%: main structure round-trips through the generated codec"
+  (match Proto.ofBytes (α := Person)
+      (Proto.toBytes (α := Person)
+        { name := "Bob", friend := some { name := "Bo", id := 7 }, tags := ["t"] }) with
+   | some v => v.name == "Bob" && v.friend.map (fun f => f.name == "Bo") == some true &&
+       v.tags == ["t"]
+   | none => false)
+#eval check "schema%: external-type structure round-trips"
+  (match Proto.ofBytes (α := People)
+      (Proto.toBytes (α := People) { people := [{ name := "Al", id := 42 }] }) with
+   | some v => match v.people with
+     | [p] => p.name == "Al" && p.id == 42
+     | _ => false
+   | none => false)
 
 private def parseError? (src : String) : Option String :=
   match parseSchema src with
@@ -249,7 +284,7 @@ private def parseError? (src : String) : Option String :=
   ((parseError? "message A { map<string, int32> m = 1; }").isSome)
 #eval check "schema source: proto2 is rejected"
   ((parseError? "syntax = \"proto2\"; message A { optional int32 x = 1; }").isSome)
-#eval check "schema source: multiple messages require parseMessage"
+#eval check "parseSchema: multiple messages require parseMessage"
   ((parseError? "message A { int32 x = 1; } message B { int32 y = 1; }").isSome)
 
 

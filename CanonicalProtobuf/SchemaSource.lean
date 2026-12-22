@@ -29,12 +29,12 @@
   `Schema.wf` requires and what the encoder emits).
 
   A type name that is not declared in the source is kept as a `.external`
-  reference in `SchemaExpr`; the `schema%` notation resolves it as a Lean
-  identifier of type `CanonicalSchema`, while `parseSchema`/`parseMessage`
-  reject it.  Both the pure parsers and the `schema%` notation return a
-  `CanonicalSchema`, a schema bundled with its `Schema.wf` proof, so callers
-  receive the well-formedness constraint at the type level instead of
-  re-checking it.
+  reference in `SchemaExpr`; `parseSchema`/`parseMessage` reject it, while
+  `parseSourceMessages` (the input of the `schema%` command) keeps declared
+  message references by path and resolves undeclared names as Lean types with a
+  `Proto` instance.  `parseSchema`/`parseMessage` return a `CanonicalSchema`, a
+  schema bundled with its `Schema.wf` proof, so callers receive the
+  well-formedness constraint at the type level instead of re-checking it.
 
   Deliberately unsupported, matching the model: maps, `oneof`, groups,
   extensions, imports, `required`, and recursive message types (a `Schema` is a
@@ -442,8 +442,8 @@ private def sortFields : List FieldAst → List FieldAst
 
 Types declared in the source are inlined as `.message`; a type name that is
 not declared in the source stays `.external` and can be resolved by the caller
-(the `schema%` notation resolves it as a Lean identifier of type
-`CanonicalSchema`). -/
+as a Lean type with a `Proto` instance (for code generation) or rejected (for
+`parseSchema`/`parseMessage`). -/
 inductive SchemaTy where
   | scalar (st : ScalarTy)
   | message (fields : List (Nat × SchemaTy))
@@ -595,7 +595,9 @@ end
 /-- Parse a proto3 schema source and resolve the top-level message `name` as the
 root schema.  Message and enum declarations may contain nested declarations and
 may reference types declared later in the file.  The source must be
-self-contained: use `schema% Name "..."` to reference Lean `Schema` values. -/
+self-contained; `parseSourceMessages` is the entry point used by `schema%` for
+code generation, where undeclared names refer to Lean types with `Proto`
+instances. -/
 def parseMessage (src : String) (name : String) : Except String CanonicalSchema := do
   let decls ← parseDecls src
   let expr ← resolveRootMessage decls name
@@ -612,5 +614,144 @@ def parseSchema (src : String) : Except String CanonicalSchema := do
   let sch ← exprToSchema expr
   if h : Schema.wf sch = true then .ok ⟨sch, h⟩
   else .error s!"message '{name}' does not form a well-formed schema"
+
+/-! ### Parsed messages for code generation
+
+`schema%` generates a Lean structure per message, so the generated structure
+needs what the schema tree throws away: field **names** and the **names** of
+the message types its fields reference (the schema inlines nested messages, a
+structure references them). -/
+
+/-- The type of a field as it appears in a generated Lean structure: declared
+message and enum types are kept by declaration path. -/
+inductive SourceTy where
+  | scalar (st : ScalarTy)
+  | enum (path : List String)
+  | message (path : List String)
+  | /-- A type name not declared in the source: resolved as a Lean type with a
+  `Proto` instance. -/
+    external (parts : List String)
+  deriving Repr
+
+/-- One field of a parsed message: its Lean-style name, field number, label
+and type. -/
+structure SourceField where
+  name : String
+  num : Nat
+  repeated : Bool
+  optional : Bool
+  ty : SourceTy
+  deriving Repr
+
+/-- One message of a parsed proto3 source, with its declaration path (nested
+messages are prefixed by their enclosing message, e.g. `["Outer", "Inner"]`). -/
+structure SourceMessage where
+  path : List String
+  fields : List SourceField
+  deriving Repr
+
+private def resolveSourceField (env : List (List String × Decl)) (scope : List String)
+    (f : FieldAst) : Except String SourceField := do
+  let base : SourceTy ← match f.ty with
+    | .scalar st => .ok (.scalar st)
+    | .named parts =>
+        match resolveType env scope parts with
+        | none => .ok (.external parts)
+        | some (target, .enum _ _) => .ok (.enum target)
+        | some (target, .message _ _ _) => .ok (.message target)
+  let packedOk (st : ScalarTy) : Except String Unit :=
+    if f.packed && !st.packable then
+      .error s!"field '{f.name}': type is not packable, so [packed = true] is invalid"
+    else .ok ()
+  let msgPackedOk : Except String Unit :=
+    if f.packed then .error s!"field '{f.name}': message fields cannot be packed"
+    else .ok ()
+  let repeated := f.label == Label.repeated
+  let optional := f.label == Label.optional
+  match base with
+  | .scalar st =>
+      packedOk st
+      .ok { name := f.name, num := f.num, repeated := repeated, optional := optional,
+            ty := .scalar st }
+  | .enum path =>
+      if f.packed then
+        -- enums are varints, hence packable
+        .ok { name := f.name, num := f.num, repeated := repeated, optional := optional,
+              ty := .enum path }
+      else
+        .ok { name := f.name, num := f.num, repeated := repeated, optional := optional,
+              ty := .enum path }
+  | .message path =>
+      msgPackedOk
+      if optional then
+        .error s!"field '{f.name}': optional message fields are not supported"
+      else
+        .ok { name := f.name, num := f.num, repeated := repeated, optional := false,
+              ty := .message path }
+  | .external parts =>
+      msgPackedOk
+      if optional then
+        .error s!"field '{f.name}': optional message fields are not supported"
+      else
+        .ok { name := f.name, num := f.num, repeated := repeated, optional := false,
+              ty := .external parts }
+
+private partial def sourceMessagesOf (env : List (List String × Decl)) :
+    List (List String × Decl) → Except String (List SourceMessage)
+  | [] => .ok []
+  | (_, .enum _ _) :: rest => sourceMessagesOf env rest
+  | (path, .message _ fields _) :: rest => do
+      checkFields (String.intercalate "." path) fields
+      let sfields ← (sortFields fields).mapM (resolveSourceField env path)
+      let tail ← sourceMessagesOf env rest
+      .ok ({ path := path, fields := sfields } :: tail)
+
+private def depsOf (m : SourceMessage) : List (List String) :=
+  m.fields.filterMap fun f =>
+    match f.ty with
+    | .message path => some path
+    | _ => none
+
+private partial def checkAcyclic (msgs : List SourceMessage) (path : List String)
+    (visiting : List (List String)) : Except String Unit := do
+  if visiting.contains path then
+    .error s!"recursive message type '{String.intercalate "." path}' is not supported"
+  match msgs.find? (fun m => m.path == path) with
+  | none => .ok ()
+  | some m => do
+      for d in depsOf m do
+        checkAcyclic msgs d (path :: visiting)
+
+/-- Order messages so that every message comes after the messages its fields
+reference (stable otherwise). -/
+private def topoOrder (msgs : List SourceMessage) : List SourceMessage :=
+  let rec loop (fuel : Nat) (done : List (List String)) (remaining : List SourceMessage)
+      (acc : List SourceMessage) : List SourceMessage :=
+    match fuel with
+    | 0 => acc.reverse ++ remaining
+    | fuel + 1 =>
+        match remaining.find? (fun m => (depsOf m).all (fun d => done.contains d)) with
+        | none => acc.reverse ++ remaining
+        | some m =>
+            loop fuel (m.path :: done)
+              (remaining.filter (fun x => x.path != m.path))
+              (m :: acc)
+  loop msgs.length [] msgs []
+
+/-- Parse a proto3 source into its messages with field names and named type
+references kept: the input for generating Lean structures.  Messages are
+returned in dependency order (dependencies first).  Recursive message types and
+the other unsupported constructs are rejected. -/
+def parseSourceMessages (src : String) : Except String (List SourceMessage) := do
+  let decls ← parseDecls src
+  let env := flattenDecls [] decls
+  checkEnvUnique env
+  let msgs ← sourceMessagesOf env env
+  if msgs.isEmpty then
+    .error "no message declared in schema source"
+  else
+    for m in msgs do
+      checkAcyclic msgs m.path []
+    .ok (topoOrder msgs)
 
 end CanonicalProto
