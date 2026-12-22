@@ -183,6 +183,85 @@ theorem fieldsOk_cons_gt {n : Nat} {ty : FieldTy} {rest : Schema} :
       simp only [fieldsOk, hfind]
       exact congrArg _ (fieldsOk_cons_gt t hrest)
 
+/-- All field numbers of a well-formed schema are positive. -/
+theorem Schema.wf_mem_pos {s : Schema} (h : Schema.wf s = true) :
+    ∀ n ∈ s.map Prod.fst, 1 ≤ n := by
+  induction s with
+  | nil => intro n hn; simp at hn
+  | cons p rest ih =>
+      obtain ⟨k, ty⟩ := p
+      obtain ⟨hpos, _, _, hrest, _⟩ := Schema.wf_cons h
+      intro n hn
+      simp only [List.map_cons, List.mem_cons] at hn
+      rcases hn with rfl | hmem
+      · exact hpos
+      · exact ih hrest n hmem
+
+/-- A message whose entries all have positive field numbers is `numsOk`. -/
+theorem numsOk_of_pos : ∀ {m : Msg}, (∀ e ∈ m, 1 ≤ e.1) → numsOk m = true
+  | [], _ => rfl
+  | (k, v) :: rest, h => by
+      simp only [numsOk, Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨h (k, v) (by simp),
+        numsOk_of_pos (fun e he => h e (by simp [he]))⟩
+
+/-- `oneofOkFrom` ignores a schema head whose field number is below every entry. -/
+theorem oneofOkFrom_cons_gt {n : Nat} {ty : FieldTy} {rest : Schema} :
+    ∀ (m : Msg), (∀ e ∈ m, n < e.1) → ∀ (used : List Nat),
+      oneofOkFrom ((n, ty) :: rest) used m = oneofOkFrom rest used m := by
+  intro m
+  induction m with
+  | nil => intro _ used; simp [oneofOkFrom]
+  | cons hd tl ih =>
+      obtain ⟨k, v⟩ := hd
+      intro hgt used
+      have hk : n < k := hgt (k, v) (by simp)
+      have hne : n ≠ k := by omega
+      have htail : ∀ e ∈ tl, n < e.1 := fun e he => hgt e (by simp [he])
+      have hf : findField ((n, ty) :: rest) k = findField rest k :=
+        findField_tail hne
+      unfold oneofOkFrom
+      rw [hf]
+      cases hfind : findField rest k with
+      | none =>
+          exact ih htail used
+      | some ty' =>
+          cases ty' with
+          | oneof g m =>
+              simp only [ih htail (g :: used)]
+          | scalar _ =>
+                  exact ih htail used
+          | optional _ =>
+                  exact ih htail used
+          | message _ =>
+                  exact ih htail used
+          | repeated _ =>
+                  exact ih htail used
+
+/-- A run of entries for a non-oneof field does not affect `oneofOkFrom`. -/
+theorem oneofOkFrom_block {s : Schema} {n : Nat} {ty : FieldTy} {used : List Nat}
+    (hf : findField s n = some ty) (hgrp : ty.group? = none) :
+    ∀ (vs : List Val) {m : Msg}, oneofOkFrom s used m = true →
+      oneofOkFrom s used (vs.map (fun v => (n, v)) ++ m) = true := by
+  intro vs
+  induction vs with
+  | nil => intro m hm; simpa using hm
+  | cons v vs ih =>
+      intro m hm
+      rw [List.map_cons, List.cons_append]
+      have hstep : oneofOkFrom s used ((n, v) :: (vs.map (fun v => (n, v)) ++ m)) =
+          oneofOkFrom s used (vs.map (fun v => (n, v)) ++ m) := by
+        rw [oneofOkFrom.eq_2 s used n v (vs.map (fun v => (n, v)) ++ m)]
+        rw [hf]
+        cases ty with
+        | scalar _ => rfl
+        | optional _ => rfl
+        | message _ => rfl
+        | repeated _ => rfl
+        | oneof g mm => simp [FieldTy.group?] at hgrp
+      rw [hstep]
+      exact ih hm
+
 /-! ### Proof-carrying values -/
 
 /-- A single field occurrence value, together with the proof that it is
@@ -216,6 +295,10 @@ inductive Slot : FieldTy → Type where
   | scalar {st : ScalarTy} (v : Option (Wrapped (.scalar st))) : Slot (.scalar st)
   | optional {st : ScalarTy} (v : Option (Wrapped (.optional st))) : Slot (.optional st)
   | message {sub : Schema} (m : Option (CanonMsg sub)) : Slot (.message sub)
+  | oneofScalar {g : Nat} {st : ScalarTy}
+      (v : Option (Wrapped (.oneof g (.scalar st)))) : Slot (.oneof g (.scalar st))
+  | oneofMessage {g : Nat} {sub : Schema} (m : Option (CanonMsg sub)) :
+      Slot (.oneof g (.message sub))
   | repPacked {st : ScalarTy} (h : st.packable = true) (run : Option (PackedRun st)) :
       Slot (.repeated (.scalar st))
   | repUnpacked {st : ScalarTy} (h : st.packable = false) (es : List (UnpackedElem st)) :
@@ -230,6 +313,10 @@ def Slot.vals {ty : FieldTy} : Slot ty → List Val
   | .optional (some w) => [w.val]
   | .message none => []
   | .message (some m) => [.message m.val]
+  | .oneofScalar none => []
+  | .oneofScalar (some w) => [w.val]
+  | .oneofMessage none => []
+  | .oneofMessage (some m) => [.message m.val]
   | .repPacked _ none => []
   | .repPacked _ (some run) => [.repeated run.vs]
   | .repUnpacked _ es => es.map (fun e => .scalar e.v)
@@ -248,6 +335,19 @@ theorem Slot.vals_canon {ty : FieldTy} (slot : Slot ty) :
       | none => intro v hv; simp [Slot.vals] at hv
       | some w => intro v hv; simp [Slot.vals] at hv; subst hv; exact w.canon
   | message m =>
+      cases m with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some m =>
+          intro v hv; simp [Slot.vals] at hv; subst hv
+          unfold canonField
+          exact m.canon
+  | oneofScalar w =>
+      cases w with
+      | none => intro v hv; simp [Slot.vals] at hv
+      | some w =>
+          intro v hv; simp [Slot.vals] at hv; subst hv
+          exact w.canon
+  | oneofMessage m =>
       cases m with
       | none => intro v hv; simp [Slot.vals] at hv
       | some m =>
@@ -289,6 +389,8 @@ theorem Slot.isMulti_of_length {ty : FieldTy} {n : Nat} {rest : Schema} (slot : 
   | scalar w => cases w <;> simp [Slot.vals] at hlen
   | optional w => cases w <;> simp [Slot.vals] at hlen
   | message m => cases m <;> simp [Slot.vals] at hlen
+  | oneofScalar w => cases w <;> simp [Slot.vals] at hlen
+  | oneofMessage m => cases m <;> simp [Slot.vals] at hlen
   | repPacked h run => cases run <;> simp [Slot.vals] at hlen
   | repUnpacked h es =>
       simp only [Slot.vals, List.length_map] at hlen
@@ -307,60 +409,399 @@ inductive Struct : Schema → Type where
   | cons {n : Nat} {ty : FieldTy} {rest : Schema} :
       Slot ty → Struct rest → Struct ((n, ty) :: rest)
 
+/-- Assemble the raw message (entries in schema order), threading the oneof
+groups already selected.  A later member of an already-selected group is
+dropped; the typed code generators never produce such a `Struct`, and keeping
+at most one member makes the result canonical by construction. -/
+def Struct.assemble : (s : Schema) → List Nat → Struct s → Msg × List Nat
+  | [], used, .nil => ([], used)
+  | (n, ty) :: rest, used, .cons slot rest' =>
+      match ty with
+      | .oneof g _ =>
+          match Slot.vals slot with
+          | [] => Struct.assemble rest used rest'
+          | v :: _ =>
+              if g ∈ used then Struct.assemble rest used rest'
+              else
+                let p := Struct.assemble rest (g :: used) rest'
+                ((n, v) :: p.1, p.2)
+      | _ =>
+          let p := Struct.assemble rest used rest'
+          (((Slot.vals slot).map (fun v => (n, v))) ++ p.1, p.2)
+
 /-- Assemble the raw message (entries in schema order). -/
-def Struct.toMsg : {s : Schema} → Struct s → Msg
-  | [], .nil => []
-  | (n, _) :: _, .cons slot rest => (Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest
+def Struct.toMsg {s : Schema} (x : Struct s) : Msg := (Struct.assemble s [] x).1
 
 /-- Every entry number of the assembled message is a schema field number. -/
+theorem Struct.assemble_mem_fst : (s : Schema) → (used : List Nat) → (x : Struct s) →
+    ∀ {e : Nat × Val}, e ∈ (Struct.assemble s used x).1 → e.1 ∈ s.map Prod.fst := by
+  intro s
+  induction s with
+  | nil =>
+      intro used x e h
+      cases x with
+      | nil => simp [Struct.assemble] at h
+  | cons p rest ih =>
+      obtain ⟨n, ty⟩ := p
+      intro used x e h
+      cases x with
+      | cons slot rest' =>
+          cases ty with
+          | scalar st =>
+              simp only [Struct.assemble, List.mem_append, List.mem_map] at h
+              rcases h with ⟨v, _, hv⟩ | h
+              · subst hv; simp
+              · exact List.mem_cons_of_mem _ (ih used rest' h)
+          | optional st =>
+              simp only [Struct.assemble, List.mem_append, List.mem_map] at h
+              rcases h with ⟨v, _, hv⟩ | h
+              · subst hv; simp
+              · exact List.mem_cons_of_mem _ (ih used rest' h)
+          | message sub =>
+              simp only [Struct.assemble, List.mem_append, List.mem_map] at h
+              rcases h with ⟨v, _, hv⟩ | h
+              · subst hv; simp
+              · exact List.mem_cons_of_mem _ (ih used rest' h)
+          | repeated t =>
+              simp only [Struct.assemble, List.mem_append, List.mem_map] at h
+              rcases h with ⟨v, _, hv⟩ | h
+              · subst hv; simp
+              · exact List.mem_cons_of_mem _ (ih used rest' h)
+          | oneof g m =>
+              unfold Struct.assemble at h
+              cases m with
+              | scalar st =>
+                  cases slot with
+                  | oneofScalar w =>
+                      cases w with
+                      | none =>
+                          simp only [Slot.vals] at h
+                          exact List.mem_cons_of_mem _ (ih used rest' h)
+                      | some w =>
+                          simp only [Slot.vals] at h
+                          by_cases hg : g ∈ used
+                          · simp only [ite_eq_left hg] at h
+                            exact List.mem_cons_of_mem _ (ih used rest' h)
+                          · simp only [ite_eq_right hg] at h
+                            rw [List.mem_cons] at h
+                            rcases h with h | h
+                            · subst h; simp
+                            · exact List.mem_cons_of_mem _ (ih (g :: used) rest' h)
+              | message sub =>
+                  cases slot with
+                  | oneofMessage mo =>
+                      cases mo with
+                      | none =>
+                          simp only [Slot.vals] at h
+                          exact List.mem_cons_of_mem _ (ih used rest' h)
+                      | some mo =>
+                          simp only [Slot.vals] at h
+                          by_cases hg : g ∈ used
+                          · simp only [ite_eq_left hg] at h
+                            exact List.mem_cons_of_mem _ (ih used rest' h)
+                          · simp only [ite_eq_right hg] at h
+                            rw [List.mem_cons] at h
+                            rcases h with h | h
+                            · subst h; simp
+                            · exact List.mem_cons_of_mem _ (ih (g :: used) rest' h)
+
 theorem Struct.mem_toMsg_fst {s : Schema} (x : Struct s) {e : Nat × Val}
-    (h : e ∈ Struct.toMsg x) : e.1 ∈ s.map Prod.fst := by
-  induction x with
-  | nil => simp [Struct.toMsg] at h
-  | cons slot rest ih =>
-      simp only [Struct.toMsg, List.mem_append, List.mem_map] at h
-      rcases h with ⟨v, _, hv⟩ | h
-      · subst hv
-        simp
-      · exact List.mem_cons_of_mem _ (ih h)
+    (h : e ∈ Struct.toMsg x) : e.1 ∈ s.map Prod.fst :=
+  Struct.assemble_mem_fst s [] x h
+
+theorem Struct.assemble_numsOk (s : Schema) (hwf : Schema.wf s = true) :
+    ∀ (used : List Nat) (x : Struct s),
+      numsOk (Struct.assemble s used x).1 = true := by
+  intro used x
+  apply numsOk_of_pos
+  intro e he
+  exact Schema.wf_mem_pos hwf e.1 (Struct.assemble_mem_fst s used x he)
+
+theorem Struct.assemble_sortedOk : (s : Schema) → Schema.wf s = true →
+    ∀ (used : List Nat) (x : Struct s),
+      sortedOk s (Struct.assemble s used x).1 = true
+  | [], _, used, .nil => by simp [Struct.assemble, sortedOk]
+  | (n, ty) :: rest, hwf, used, .cons slot rest' => by
+      obtain ⟨_, _, _, hwfRest, hlt⟩ := Schema.wf_cons hwf
+      have hmem : ∀ (u : List Nat) {e : Nat × Val},
+          e ∈ (Struct.assemble rest u rest').1 → n < e.1 := by
+        intro u e he
+        obtain ⟨p, hp, hpe⟩ := List.mem_map.1
+          (Struct.assemble_mem_fst rest u rest' he)
+        rw [← hpe]
+        exact hlt p hp
+      cases ty with
+      | scalar st =>
+          simp only [Struct.assemble]
+          refine sortedOk_append
+            (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
+            (by
+              rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+              exact Struct.assemble_sortedOk rest hwfRest used rest')
+            ?_
+          intro x hx y hy
+          simp only [List.mem_map] at hx
+          obtain ⟨v, _, rfl⟩ := hx
+          exact hmem used hy
+      | optional st =>
+          simp only [Struct.assemble]
+          refine sortedOk_append
+            (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
+            (by
+              rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+              exact Struct.assemble_sortedOk rest hwfRest used rest')
+            ?_
+          intro x hx y hy
+          simp only [List.mem_map] at hx
+          obtain ⟨v, _, rfl⟩ := hx
+          exact hmem used hy
+      | message sub =>
+          simp only [Struct.assemble]
+          refine sortedOk_append
+            (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
+            (by
+              rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+              exact Struct.assemble_sortedOk rest hwfRest used rest')
+            ?_
+          intro x hx y hy
+          simp only [List.mem_map] at hx
+          obtain ⟨v, _, rfl⟩ := hx
+          exact hmem used hy
+      | repeated t =>
+          simp only [Struct.assemble]
+          refine sortedOk_append
+            (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
+            (by
+              rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+              exact Struct.assemble_sortedOk rest hwfRest used rest')
+            ?_
+          intro x hx y hy
+          simp only [List.mem_map] at hx
+          obtain ⟨v, _, rfl⟩ := hx
+          exact hmem used hy
+      | oneof g m =>
+          cases m with
+          | scalar st =>
+              cases slot with
+              | oneofScalar w =>
+                  cases w with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+                      exact Struct.assemble_sortedOk rest hwfRest used rest'
+                  | some w =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+                        exact Struct.assemble_sortedOk rest hwfRest used rest'
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        refine sortedOk_append
+                          (s := ((n, FieldTy.oneof g (MemberTy.scalar st)) :: rest))
+                          (a := [(n, w.val)])
+                          (b := (Struct.assemble rest (g :: used) rest').1) (by simp [sortedOk]) ?_ ?_
+                        · rw [sortedOk_cons_gt _ (fun e he => hmem (g :: used) he)]
+                          exact Struct.assemble_sortedOk rest hwfRest (g :: used) rest'
+                        · intro x hx y hy
+                          simp only [List.mem_singleton] at hx
+                          subst hx
+                          exact hmem (g :: used) hy
+          | message sub =>
+              cases slot with
+              | oneofMessage mo =>
+                  cases mo with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+                      exact Struct.assemble_sortedOk rest hwfRest used rest'
+                  | some mo =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [sortedOk_cons_gt _ (fun e he => hmem used he)]
+                        exact Struct.assemble_sortedOk rest hwfRest used rest'
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        refine sortedOk_append
+                          (s := ((n, FieldTy.oneof g (MemberTy.message sub)) :: rest))
+                          (a := [(n, .message mo.val)])
+                          (b := (Struct.assemble rest (g :: used) rest').1) (by simp [sortedOk]) ?_ ?_
+                        · rw [sortedOk_cons_gt _ (fun e he => hmem (g :: used) he)]
+                          exact Struct.assemble_sortedOk rest hwfRest (g :: used) rest'
+                        · intro x hx y hy
+                          simp only [List.mem_singleton] at hx
+                          subst hx
+                          exact hmem (g :: used) hy
+
+theorem Struct.assemble_fieldsOk : (s : Schema) → Schema.wf s = true →
+    ∀ (used : List Nat) (x : Struct s),
+      fieldsOk s (Struct.assemble s used x).1 = true
+  | [], _, used, .nil => by simp [Struct.assemble, fieldsOk]
+  | (n, ty) :: rest, hwf, used, .cons slot rest' => by
+      obtain ⟨_, _, _, hwfRest, hlt⟩ := Schema.wf_cons hwf
+      have hmem : ∀ (u : List Nat) {e : Nat × Val},
+          e ∈ (Struct.assemble rest u rest').1 → n < e.1 := by
+        intro u e he
+        obtain ⟨p, hp, hpe⟩ := List.mem_map.1
+          (Struct.assemble_mem_fst rest u rest' he)
+        rw [← hpe]
+        exact hlt p hp
+      have hfind : findField ((n, ty) :: rest) n = some ty := findField_head n ty rest
+      cases ty with
+      | scalar st =>
+          simp only [Struct.assemble]
+          refine fieldsOk_append
+            (fieldsOk_map_same hfind (Slot.vals_canon slot)) ?_
+          rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+          exact Struct.assemble_fieldsOk rest hwfRest used rest'
+      | optional st =>
+          simp only [Struct.assemble]
+          refine fieldsOk_append
+            (fieldsOk_map_same hfind (Slot.vals_canon slot)) ?_
+          rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+          exact Struct.assemble_fieldsOk rest hwfRest used rest'
+      | message sub =>
+          simp only [Struct.assemble]
+          refine fieldsOk_append
+            (fieldsOk_map_same hfind (Slot.vals_canon slot)) ?_
+          rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+          exact Struct.assemble_fieldsOk rest hwfRest used rest'
+      | repeated t =>
+          simp only [Struct.assemble]
+          refine fieldsOk_append
+            (fieldsOk_map_same hfind (Slot.vals_canon slot)) ?_
+          rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+          exact Struct.assemble_fieldsOk rest hwfRest used rest'
+      | oneof g m =>
+          cases m with
+          | scalar st =>
+              cases slot with
+              | oneofScalar w =>
+                  cases w with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+                      exact Struct.assemble_fieldsOk rest hwfRest used rest'
+                  | some w =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+                        exact Struct.assemble_fieldsOk rest hwfRest used rest'
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        simp only [fieldsOk, hfind, Bool.and_eq_true]
+                        refine ⟨w.canon, ?_⟩
+                        rw [fieldsOk_cons_gt _ (fun e he => hmem (g :: used) he)]
+                        exact Struct.assemble_fieldsOk rest hwfRest (g :: used) rest'
+          | message sub =>
+              cases slot with
+              | oneofMessage mo =>
+                  cases mo with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+                      exact Struct.assemble_fieldsOk rest hwfRest used rest'
+                  | some mo =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [fieldsOk_cons_gt _ (fun e he => hmem used he)]
+                        exact Struct.assemble_fieldsOk rest hwfRest used rest'
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        simp only [fieldsOk, hfind, Bool.and_eq_true]
+                        refine ⟨?_, ?_⟩
+                        · unfold canonField; exact mo.canon
+                        · rw [fieldsOk_cons_gt _ (fun e he => hmem (g :: used) he)]
+                          exact Struct.assemble_fieldsOk rest hwfRest (g :: used) rest'
+
+theorem Struct.assemble_oneofOkFrom : (s : Schema) → Schema.wf s = true →
+    ∀ (used : List Nat) (x : Struct s),
+      oneofOkFrom s used (Struct.assemble s used x).1 = true
+  | [], _, used, .nil => by simp [Struct.assemble, oneofOkFrom]
+  | (n, ty) :: rest, hwf, used, .cons slot rest' => by
+      obtain ⟨_, _, _, hwfRest, hlt⟩ := Schema.wf_cons hwf
+      have hmem : ∀ (u : List Nat) {e : Nat × Val},
+          e ∈ (Struct.assemble rest u rest').1 → n < e.1 := by
+        intro u e he
+        obtain ⟨p, hp, hpe⟩ := List.mem_map.1
+          (Struct.assemble_mem_fst rest u rest' he)
+        rw [← hpe]
+        exact hlt p hp
+      have hfind : findField ((n, ty) :: rest) n = some ty := findField_head n ty rest
+      cases ty with
+      | scalar st =>
+          simp only [Struct.assemble]
+          refine oneofOkFrom_block hfind rfl (Slot.vals slot) ?_
+          rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+          exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+      | optional st =>
+          simp only [Struct.assemble]
+          refine oneofOkFrom_block hfind rfl (Slot.vals slot) ?_
+          rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+          exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+      | message sub =>
+          simp only [Struct.assemble]
+          refine oneofOkFrom_block hfind rfl (Slot.vals slot) ?_
+          rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+          exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+      | repeated t =>
+          simp only [Struct.assemble]
+          refine oneofOkFrom_block hfind rfl (Slot.vals slot) ?_
+          rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+          exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+      | oneof g m =>
+          cases m with
+          | scalar st =>
+              cases slot with
+              | oneofScalar w =>
+                  cases w with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+                      exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+                  | some w =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+                        exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+                      · have hc : used.contains g = false := by
+                          cases h : used.contains g with
+                          | false => rfl
+                          | true => exact absurd (List.contains_iff_mem.mp h) hg
+                        simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        rw [oneofOkFrom.eq_2]
+                        simp only [hfind, hc, Bool.not_false, Bool.true_and]
+                        rw [oneofOkFrom_cons_gt _ (fun e he => hmem (g :: used) he) (g :: used)]
+                        exact Struct.assemble_oneofOkFrom rest hwfRest (g :: used) rest'
+          | message sub =>
+              cases slot with
+              | oneofMessage mo =>
+                  cases mo with
+                  | none =>
+                      simp only [Struct.assemble, Slot.vals]
+                      rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+                      exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+                  | some mo =>
+                      by_cases hg : g ∈ used
+                      · simp only [Struct.assemble, Slot.vals, ite_eq_left hg]
+                        rw [oneofOkFrom_cons_gt _ (fun e he => hmem used he) used]
+                        exact Struct.assemble_oneofOkFrom rest hwfRest used rest'
+                      · have hc : used.contains g = false := by
+                          cases h : used.contains g with
+                          | false => rfl
+                          | true => exact absurd (List.contains_iff_mem.mp h) hg
+                        simp only [Struct.assemble, Slot.vals, ite_eq_right hg]
+                        rw [oneofOkFrom.eq_2]
+                        simp only [hfind, hc, Bool.not_false, Bool.true_and]
+                        rw [oneofOkFrom_cons_gt _ (fun e he => hmem (g :: used) he) (g :: used)]
+                        exact Struct.assemble_oneofOkFrom rest hwfRest (g :: used) rest'
 
 /-- **The construction theorem**: for every well-formed schema, the message a
 `Struct` assembles to is canonical. -/
 theorem Struct.toMsg_canon : (s : Schema) → Schema.wf s = true → (x : Struct s) →
     canonMsgRaw s (Struct.toMsg x) = true
-  | [], _, .nil => by simp [Struct.toMsg, canonMsgRaw, numsOk, sortedOk, fieldsOk]
-  | (n, ty) :: rest, hwf, .cons slot rest' => by
-      obtain ⟨hpos, _hbound, _htywf, hwfRest, hlt⟩ := Schema.wf_cons hwf
-      have ih := Struct.toMsg_canon rest hwfRest rest'
-      simp only [canonMsgRaw, Bool.and_eq_true] at ih
-      obtain ⟨⟨hnumsRest, hsortRest⟩, hfieldsRest⟩ := ih
-      have hmem : ∀ e ∈ Struct.toMsg rest', n < e.1 := by
-        intro e he
-        obtain ⟨p, hp, hpe⟩ := List.mem_map.1 (Struct.mem_toMsg_fst rest' he)
-        rw [← hpe]
-        exact hlt p hp
-      have hfind : findField ((n, ty) :: rest) n = some ty := findField_head n ty rest
-      have hnums : numsOk ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
-        numsOk_append (numsOk_map_same hpos) hnumsRest
-      have hsort : sortedOk ((n, ty) :: rest)
-          ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
-        sortedOk_append
-          (sortedOk_same_num (fun hlen => Slot.isMulti_of_length slot hlen))
-          (by rw [sortedOk_cons_gt (Struct.toMsg rest') hmem]; exact hsortRest)
-          (by
-            intro x hx y hy
-            simp only [List.mem_map] at hx
-            obtain ⟨v, _, rfl⟩ := hx
-            exact hmem y hy)
-      have hfields : fieldsOk ((n, ty) :: rest)
-          ((Slot.vals slot).map (fun v => (n, v)) ++ Struct.toMsg rest') = true :=
-        fieldsOk_append
-          (fieldsOk_map_same hfind (Slot.vals_canon slot))
-          (by
-            rw [fieldsOk_cons_gt (Struct.toMsg rest') hmem]
-            exact hfieldsRest)
-      simp only [canonMsgRaw, Struct.toMsg, hnums, hsort, hfields, Bool.and_self]
-
+  | s, hwf, x => by
+      have hnums := Struct.assemble_numsOk s hwf [] x
+      have hsort := Struct.assemble_sortedOk s hwf [] x
+      have hfields := Struct.assemble_fieldsOk s hwf [] x
+      have honeof := Struct.assemble_oneofOkFrom s hwf [] x
+      simp only [Struct.toMsg, canonMsgRaw, oneofOk, hnums, hsort, hfields, honeof,
+        Bool.and_self]
 /-- Certified message for a raw schema (the form nested messages use). -/
 def Struct.toCanonMsg (s : Schema) (h : Schema.wf s = true) (x : Struct s) : CanonMsg s :=
   ⟨Struct.toMsg x, Struct.toMsg_canon s h x⟩
@@ -725,6 +1166,28 @@ def opt {st : ScalarTy} (x : Host st) : Slot (.optional st) :=
 
 /-- An absent `optional` scalar field: no entry is emitted. -/
 def absentOpt {st : ScalarTy} : Slot (.optional st) := .optional none
+
+/-- An absent oneof scalar member. -/
+def oneofScalarNone {g : Nat} {st : ScalarTy} : Slot (.oneof g (.scalar st)) :=
+  .oneofScalar none
+
+/-- A present oneof scalar member from an `Option` (explicit presence: defaults
+are encoded when `some`). -/
+def oneofScalarOption {g : Nat} {st : ScalarTy} :
+    Option (Host st) → Slot (.oneof g (.scalar st))
+  | none => .oneofScalar none
+  | some x => .oneofScalar (some ⟨.scalar (Host.encode st x), by
+      unfold canonField
+      exact Host.encode_ok st x⟩)
+
+/-- An absent oneof message member. -/
+def oneofMessageNone {g : Nat} {sub : Schema} : Slot (.oneof g (.message sub)) :=
+  .oneofMessage none
+
+/-- A present oneof message member. -/
+def oneofMsg {g : Nat} {sub : Schema} (m : CanonMsg sub) :
+    Slot (.oneof g (.message sub)) :=
+  .oneofMessage (some m)
 
 /-- An `optional` scalar slot from an `Option`: `none` means absent. -/
 def ofOption {st : ScalarTy} : Option (Host st) → Slot (.optional st)

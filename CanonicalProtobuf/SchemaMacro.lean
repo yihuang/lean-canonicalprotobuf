@@ -100,24 +100,49 @@ private def fieldDefaultText (f : SourceField) : String :=
     | .enum _ => scalarDefaultText .enum
     | .message _ | .external _ => "none"
 
+private def indexed {α : Type} (xs : List α) : List (Nat × α) :=
+  let rec go (i : Nat) : List α → List (Nat × α)
+    | [] => []
+    | x :: rest => (i, x) :: go (i + 1) rest
+  go 0 xs
+
+private def oneofTypeName (gname : String) : String := gname ++ "_oneof"
+
+private def oneofInductiveText (m : SourceMessage) (idx : Nat) (gname : String) : String :=
+  let members := m.fields.filter (fun f => f.group == some idx)
+  let declName := pathText (m.path ++ [oneofTypeName gname])
+  let ctors := members.map fun f =>
+    s!"  | {identText f.name} (_v : {elemTyText f})"
+  let lines := ctors ++ ["  deriving Repr, Inhabited"]
+  s!"inductive {declName} where\n{String.intercalate "\n" lines}\n"
+
 private def structText (m : SourceMessage) : String :=
   let declName := pathText m.path
-  let fields := m.fields.map fun f =>
-    s!"  {identText f.name} : {fieldTypeText f} := {fieldDefaultText f}"
+  let plain := (m.fields.filter (fun f => f.group.isNone)).map fun f =>
+    (f.num, s!"  {identText f.name} : {fieldTypeText f} := {fieldDefaultText f}")
+  let oneofFields := (indexed m.oneofs).map fun (idx, gname) =>
+    let firstNum := (m.fields.find? (fun f => f.group == some idx)).map (·.num) |>.getD 0
+    (firstNum, s!"  {identText gname} : Option {pathText (m.path ++ [oneofTypeName gname])} := none")
+  let fields := (plain ++ oneofFields).mergeSort (fun a b => a.1 < b.1) |>.map Prod.snd
   let lines := fields ++ ["  deriving Repr, Inhabited"]
   s!"structure {declName} where\n{String.intercalate "\n" lines}\n"
 
-/-- The protobuf metadata handed to `addProtoMsg`: numbers, and the proto scalar
-type for scalar/enum fields (`none` for message fields, whose type is not
-ambiguous). -/
-private def metaOf (m : SourceMessage) : Array (Name × Nat × Option ScalarTy) :=
-  m.fields.toArray.map fun f =>
-    let override : Option ScalarTy :=
-      match f.ty with
-      | .scalar st => some st
-      | .enum _ => some .enum
-      | .message _ | .external _ => none
-    (Name.mkSimple f.name, f.num, override)
+private def overrideOf (f : SourceField) : Option ScalarTy :=
+  match f.ty with
+  | .scalar st => some st
+  | .enum _ => some .enum
+  | .message _ | .external _ => none
+
+/-- The protobuf metadata handed to `addProtoMsg`: plain fields and oneof
+groups (constructor names, numbers, and proto scalar overrides). -/
+private def metaOf (m : SourceMessage) : Array ProtoFieldSpec :=
+  let plain := (m.fields.filter (fun f => f.group.isNone)).map fun f =>
+    ProtoFieldSpec.plain (Name.mkSimple f.name) f.num (overrideOf f)
+  let oneofs := (indexed m.oneofs).map fun (idx, gname) =>
+    let members := (m.fields.filter (fun f => f.group == some idx)).map fun f =>
+      { ctor := Name.mkSimple f.name, num := f.num, override := overrideOf f : ProtoMemberSpec }
+    ProtoFieldSpec.oneof (Name.mkSimple gname) idx members
+  (plain ++ oneofs).toArray
 
 /-- Check that an external type name resolves to a Lean type with the instances
 the generated structure needs (`Proto` for the codec, `Repr`/`Inhabited` for the
@@ -159,17 +184,34 @@ private def elabSchemaCmd : CommandElab := fun stx => do
               if f.name == "schema" || f.name == "instProto" then
                 throwError "schema%: message '{String.intercalate "." m.path}': field name \
                   '{f.name}' collides with the generated declaration `{f.name}`; rename the field"
+            for gname in m.oneofs do
+              if gname == "schema" || gname == "instProto" then
+                throwError "schema%: message '{String.intercalate "." m.path}': oneof name \
+                  '{gname}' collides with the generated declaration `{gname}`; rename the oneof"
+              let typeName := oneofTypeName gname
+              let oneofPath := m.path ++ [typeName]
+              let clash :=
+                msgs.any (fun x =>
+                  x.path == oneofPath ||
+                  x.oneofs.any fun h =>
+                    x.path ++ [oneofTypeName h] == oneofPath &&
+                      !(x.path == m.path && h == gname)) ||
+                m.fields.any (fun f => f.name == typeName)
+              if clash then
+                throwError "schema%: message '{String.intercalate "." m.path}': oneof '{gname}' \
+                  collides with a generated type name"
             for f in m.fields do
               match f.ty with
               | .external parts => checkExternal m.path f parts
               | _ => pure ()
             let env ← getEnv
-            let text := structText m
-            let structStx ← liftCoreM <|
-              match Parser.runParserCategory env `command text "<schema%>" with
-              | .ok stx => pure stx
-              | .error msg => throwError "schema%: {msg}"
-            elabCommand structStx
+            let texts := (indexed m.oneofs).map (fun (idx, gname) => oneofInductiveText m idx gname) ++ [structText m]
+            for text in texts do
+              let cmdStx ← liftCoreM <|
+                match Parser.runParserCategory env `command text "<schema%>" with
+                | .ok stx => pure stx
+                | .error msg => throwError "schema%: {msg}"
+              elabCommand cmdStx
             let structName := m.path.foldl (fun acc p => Name.str acc p) ns
             addProtoMsg structName (metaOf m)
   | _ => throwError "schema%: malformed command"

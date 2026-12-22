@@ -522,4 +522,161 @@ private def showDocRec : Option DocRec → String
         { tags := ["x", "y"], items := [{ k := "a" }, { k := "b" }], opt := some 0 }))
     == "[x, y]/[a, b]/(some 0)")
 
+/-! ### oneof -/
+
+schema% "
+  message OneofSub { string s = 1; }
+  message OneofMsg {
+    string name = 1;
+    oneof contact {
+      string email = 2;
+      int32  phone = 3;
+      OneofSub sub = 4;
+    }
+    uint32 age = 5;
+  }
+"
+
+#eval check "schema%: oneof generates grouped schema fields"
+  (OneofMsg.schema.fields ==
+    [(1, .scalar .string),
+     (2, .oneof 0 (.scalar .string)),
+     (3, .oneof 0 (.scalar .int32)),
+     (4, .oneof 0 (.message [(1, .scalar .string)])),
+     (5, .scalar .uint32)])
+
+private def showOneofMsg : Option OneofMsg → String
+  | none => "none"
+  | some v =>
+      let contact := match v.contact with
+        | none => "none"
+        | some (.email e) => s!"email:{e}"
+        | some (.phone p) => s!"phone:{p.toInt}"
+        | some (.sub s) => s!"sub:{s.s}"
+      s!"{v.name}/{contact}/{v.age.toNat}"
+
+#eval check "schema%: oneof absent is the empty message"
+  (Proto.toBytes (α := OneofMsg) {} == bytes [] &&
+   showOneofMsg (Proto.ofBytes (α := OneofMsg) (bytes [])) == "/none/0")
+#eval check "schema%: selected oneof scalar default is encoded"
+  (Proto.toBytes (α := OneofMsg) { contact := some (.email "") } == bytes [0x12, 0x00] &&
+   showOneofMsg (Proto.ofBytes (α := OneofMsg) (bytes [0x12, 0x00])) == "/email:/0")
+#eval check "schema%: selected oneof message may be empty and is encoded"
+  (Proto.toBytes (α := OneofMsg) { contact := some (.sub { s := "" }) } == bytes [0x22, 0x00] &&
+   showOneofMsg (Proto.ofBytes (α := OneofMsg) (bytes [0x22, 0x00])) == "/sub:/0")
+#eval check "schema%: oneof round-trips with other fields"
+  (showOneofMsg (Proto.ofBytes (α := OneofMsg)
+      (Proto.toBytes (α := OneofMsg)
+        { name := "Al", contact := some (.phone 0), age := 7 }))
+    == "Al/phone:0/7")
+#eval check "schema%: two members of one oneof are rejected"
+  ((Proto.ofBytes (α := OneofMsg) (bytes [0x12, 0x00, 0x18, 0x00])).isNone)
+#eval check "schema%: repeated occurrence of one oneof member is rejected"
+  ((Proto.ofBytes (α := OneofMsg) (bytes [0x12, 0x00, 0x12, 0x00])).isNone)
+
+private def parseOk? (src : String) : Option CanonicalSchema :=
+  match parseSchema src with
+  | .ok s => some s
+  | .error _ => none
+
+#eval check "schema source: oneof parses to grouped fields"
+  ((parseOk? "message M { string a = 1; oneof g { string b = 2; int32 c = 3; } uint32 d = 4; }").map
+      (fun s => s.fields ==
+        [(1, .scalar .string), (2, .oneof 0 (.scalar .string)),
+         (3, .oneof 0 (.scalar .int32)), (4, .scalar .uint32)])
+    == some true)
+#eval check "schema source: oneof conflict is non-canonical and rejected"
+  (match parseOk? "message M { oneof g { string b = 2; int32 c = 3; } }" with
+   | some s =>
+       !canonMsg s [(2, .scalar (.s ByteArray.empty)), (3, .scalar (.n 0))] &&
+       (decode s (bytes [0x12, 0x00, 0x18, 0x00])).isNone &&
+       (decode s (bytes [0x12, 0x00])).isSome
+   | none => false)
+#eval check "schema source: repeated/optional inside oneof are rejected"
+  ((parseError? "message M { oneof g { repeated int32 xs = 1; } }").isSome &&
+   (parseError? "message M { oneof g { optional int32 x = 1; } }").isSome)
+#eval check "schema source: empty oneof is rejected"
+  ((parseError? "message M { oneof g { } }").isSome)
+#eval check "schema source: duplicate oneof name is rejected"
+  ((parseError? "message M { oneof g { int32 a = 1; } oneof g { int32 b = 2; } }").isSome)
+#eval check "schema source: oneof name colliding with field is rejected"
+  ((parseError? "message M { int32 g = 1; oneof g { int32 a = 2; } }").isSome)
+#eval check "schema source: duplicate number across field and oneof is rejected"
+  ((parseError? "message M { int32 a = 1; oneof g { int32 b = 1; } }").isSome)
+#eval check "schema source: recursive message through oneof is rejected"
+  ((parseError? "message M { oneof g { M next = 1; } }").isSome)
+
+inductive OneofContact where
+  | email (v : String)
+  | phone (v : Int32)
+  | enabled (v : Bool)
+  deriving Repr, Inhabited
+
+structure OptOneofRec where
+  name : String := ""
+  contact : Option OneofContact := none
+  deriving Repr, Inhabited
+
+proto_msg OptOneofRec where
+  name = 1
+  contact = oneof {
+    email = 2
+    phone = 3 as sint32
+    enabled = 4
+  }
+
+private def showOptOneof : Option OptOneofRec → String
+  | none => "none"
+  | some v =>
+      let c := match v.contact with
+        | none => "none"
+        | some (.email e) => s!"email:{e}"
+        | some (.phone p) => s!"phone:{p.toInt}"
+        | some (.enabled b) => s!"enabled:{b}"
+      s!"{v.name}/{c}"
+
+#eval check "proto_msg: optional oneof schema"
+  (OptOneofRec.schema.fields ==
+    [(1, .scalar .string), (2, .oneof 0 (.scalar .string)),
+     (3, .oneof 0 (.scalar .sint32)), (4, .oneof 0 (.scalar .bool))])
+#eval check "proto_msg: optional oneof absent and default are distinct"
+  (Proto.toBytes (α := OptOneofRec) {} == bytes [] &&
+   Proto.toBytes (α := OptOneofRec) { contact := some (.enabled false) } == bytes [0x20, 0x00] &&
+   showOptOneof (Proto.ofBytes (α := OptOneofRec) (bytes [])) == "/none" &&
+   showOptOneof (Proto.ofBytes (α := OptOneofRec) (bytes [0x20, 0x00])) == "/enabled:false")
+#eval check "proto_msg: optional oneof round-trips"
+  (showOptOneof (Proto.ofBytes (α := OptOneofRec)
+      (Proto.toBytes (α := OptOneofRec) { name := "x", contact := some (.phone (-150)) }))
+    == "x/phone:-150")
+#eval check "proto_msg: optional oneof rejects two members"
+  ((Proto.ofBytes (α := OptOneofRec) (bytes [0x12, 0x00, 0x20, 0x00])).isNone)
+
+structure ReqOneofRec where
+  contact : OneofContact := .email ""
+  deriving Repr, Inhabited
+
+proto_msg ReqOneofRec where
+  contact = oneof {
+    email = 2
+    phone = 3
+    enabled = 4
+  }
+
+private def showReqOneof : Option ReqOneofRec → String
+  | none => "none"
+  | some v => match v.contact with
+    | .email e => s!"email:{e}"
+    | .phone p => s!"phone:{p.toInt}"
+    | .enabled b => s!"enabled:{b}"
+
+#eval check "proto_msg: required oneof always writes one member"
+  (Proto.toBytes (α := ReqOneofRec) { contact := .phone 0 } == bytes [0x18, 0x00] &&
+   Proto.toBytes (α := ReqOneofRec) { contact := .email "" } == bytes [0x12, 0x00])
+#eval check "proto_msg: required oneof round-trips"
+  (showReqOneof (Proto.ofBytes (α := ReqOneofRec)
+      (Proto.toBytes (α := ReqOneofRec) { contact := .enabled true })) == "enabled:true")
+#eval check "proto_msg: required oneof rejects absent group strictly"
+  ((Proto.ofBytes (α := ReqOneofRec) (bytes [])).isNone &&
+   (Proto.ofBytes (α := ReqOneofRec) (bytes [0x0a, 0x00])).isNone)
+
 end CanonicalProto

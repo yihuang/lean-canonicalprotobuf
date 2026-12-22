@@ -49,9 +49,84 @@ theorem fieldsOk_cons {s : Schema} {n : Nat} {v : Val} {rest : Msg}
   | some ty => intro h1; exact ⟨ty, rfl, h1⟩
 
 theorem canonMsgRaw_facts {s : Schema} {m : Msg} (h : canonMsgRaw s m = true) :
-    numsOk m = true ∧ sortedOk s m = true ∧ fieldsOk s m = true := by
+    numsOk m = true ∧ sortedOk s m = true ∧ fieldsOk s m = true ∧ oneofOk s m = true := by
   simp only [canonMsgRaw, Bool.and_eq_true] at h
-  exact ⟨h.1.1, h.1.2, h.2⟩
+  exact ⟨h.1.1.1, h.1.1.2, h.1.2, h.2⟩
+
+theorem oneofOkFrom_mono {s : Schema} : ∀ (m : Msg) {used used' : List Nat},
+    (∀ g, g ∈ used' → g ∈ used) →
+    oneofOkFrom s used m = true → oneofOkFrom s used' m = true := by
+  intro m
+  induction m with
+  | nil => intro used used' _ h; simp [oneofOkFrom] at h ⊢
+  | cons hd tl ih =>
+      obtain ⟨n, v⟩ := hd
+      intro used used' hsub h
+      unfold oneofOkFrom at h ⊢
+      cases hf : findField s n with
+      | none =>
+          simp only [hf] at h ⊢
+          exact ih hsub h
+      | some ty =>
+          cases ty with
+          | oneof g m =>
+              simp only [hf, Bool.and_eq_true, Bool.not_eq_true'] at h ⊢
+              obtain ⟨hnot, hrest⟩ := h
+              refine ⟨?_, ?_⟩
+              · cases hc : used'.contains g with
+                | false => rfl
+                | true =>
+                    have hmem : g ∈ used' := List.contains_iff_mem.mp hc
+                    have hused : g ∈ used := hsub g hmem
+                    have hcused : used.contains g = true := List.contains_iff_mem.mpr hused
+                    rw [hcused] at hnot
+                    simp at hnot
+              · exact ih (fun x hx => by
+                    cases hx with
+                    | head => exact List.mem_cons_self ..
+                    | tail _ hx' => exact List.mem_cons_of_mem _ (hsub x hx')) hrest
+          | scalar _ =>
+              simp only [hf] at h ⊢
+              exact ih hsub h
+          | optional _ =>
+              simp only [hf] at h ⊢
+              exact ih hsub h
+          | message _ =>
+              simp only [hf] at h ⊢
+              exact ih hsub h
+          | repeated _ =>
+              simp only [hf] at h ⊢
+              exact ih hsub h
+theorem oneofOk_tail {s : Schema} {n : Nat} {v : Val} {rest : Msg}
+    (h : oneofOk s ((n, v) :: rest) = true) : oneofOk s rest = true := by
+  unfold oneofOk at h ⊢
+  cases rest with
+  | nil => simp [oneofOkFrom]
+  | cons hd tl =>
+      obtain ⟨n', v'⟩ := hd
+      unfold oneofOkFrom at h
+      cases hf : findField s n with
+      | none =>
+          simp only [hf] at h
+          exact h
+      | some ty =>
+          cases ty with
+          | oneof g m =>
+              simp only [hf, Bool.and_eq_true] at h
+              exact oneofOkFrom_mono ((n', v') :: tl) (used := g :: []) (used' := [])
+                (fun x hx => by simp_all) h.2
+          | scalar _ =>
+              simp only [hf] at h
+              exact h
+          | optional _ =>
+              simp only [hf] at h
+              exact h
+          | message _ =>
+              simp only [hf] at h
+              exact h
+          | repeated _ =>
+              simp only [hf] at h
+              exact h
 
 theorem sortedOk_orderOk : ∀ (m : Msg) (s : Schema) (last : Nat),
     sortedOk s m = true →
@@ -83,7 +158,7 @@ theorem sortedOk_orderOk : ∀ (m : Msg) (s : Schema) (last : Nat),
           exact ih s n hrest hsorted' 
 
 theorem canonMsgRaw_orderOk {s : Schema} {m : Msg} (h : canonMsgRaw s m = true) : orderOk s 0 m = true := by
-  obtain ⟨hnums, hsorted, _⟩ := canonMsgRaw_facts h
+  obtain ⟨hnums, hsorted, _, _⟩ := canonMsgRaw_facts h
   match m with
   | [] => rfl
   | (n, v) :: rest =>
@@ -109,9 +184,21 @@ theorem parsePiece_complete_optional {st : ScalarTy} {sv : SVal} (rest : ByteLis
   simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, Option.map,
     parseScalarPayload_complete rest hok]
 
+theorem parsePiece_complete_oneofScalar {g : Nat} {st : ScalarTy} {sv : SVal}
+    (rest : ByteList) (hok : SVal.ok st sv = true) :
+    parsePiece (FieldTy.oneof g (.scalar st)) st.wire.code (payloadOf st sv ++ rest) =
+      some (.full (.scalar sv), rest) := by
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, Option.map,
+    parseScalarPayload_complete rest hok]
+
 theorem parsePiece_complete_msg {s : Schema} {chunk : ByteList} (rest : ByteList) :
     parsePiece (.message s) WireType.len.code (varintEncode chunk.length ++ chunk ++ rest) =
       some (.body s chunk, rest) := by
+  simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, parseLen_complete]
+
+theorem parsePiece_complete_oneofMsg {g : Nat} {s : Schema} {chunk : ByteList} (rest : ByteList) :
+    parsePiece (.oneof g (.message s)) WireType.len.code
+      (varintEncode chunk.length ++ chunk ++ rest) = some (.body s chunk, rest) := by
   simp only [parsePiece, FieldTy.expectedWire, ↓reduceIte, parseLen_complete]
 
 theorem parsePiece_complete_repMsg {s : Schema} {chunk : ByteList} (rest : ByteList) :
@@ -226,6 +313,18 @@ theorem encodeField_fullPayload {num : Nat} {ty : FieldTy} {v : Val}
       | message m => rw [encodeField.eq_3, FieldTy.expectedWire, fullPayload, List.append_assoc]
       | scalar sv => rw [cf_m_sc s sv] at hc; exact absurd hc (by decide)
       | repeated vs => rw [cf_m_rep s vs] at hc; exact absurd hc (by decide)
+  | oneof g m =>
+      cases m with
+      | scalar st =>
+          cases v with
+          | scalar sv => rw [encodeField.eq_4, FieldTy.expectedWire, fullPayload]
+          | message m => simp_all [canonField]
+          | repeated vs => simp_all [canonField]
+      | message s =>
+          cases v with
+          | message m => rw [encodeField.eq_5, FieldTy.expectedWire, fullPayload, List.append_assoc]
+          | scalar sv => simp_all [canonField]
+          | repeated vs => simp_all [canonField]
   | repeated t =>
       cases t with
       | scalar st =>
@@ -235,12 +334,12 @@ theorem encodeField_fullPayload {num : Nat} {ty : FieldTy} {v : Val}
               unfold canonRep at hc
               simp only [Bool.and_eq_true] at hc
               obtain ⟨⟨hpk, _⟩, _⟩ := hc
-              rw [encodeField.eq_4, ite_eq_left hpk, FieldTy.expectedWire, fullPayload, List.append_assoc]
+              rw [encodeField.eq_6, ite_eq_left hpk, FieldTy.expectedWire, fullPayload, List.append_assoc]
           | scalar sv =>
               have hne : (∀ (st' : ScalarTy) (vs : List SVal),
                   Val.scalar sv = Val.repeated vs → (ElemTy.scalar st) = ElemTy.scalar st' → False) := by
                 intro st' vs h1 h2; simp at h1
-              rw [encodeField.eq_5 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_1]
+              rw [encodeField.eq_7 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_1]
           | message m => rw [cf_rs_msg st m] at hc; exact absurd hc (by decide)
       | message ms =>
           cases v with
@@ -248,15 +347,18 @@ theorem encodeField_fullPayload {num : Nat} {ty : FieldTy} {v : Val}
               have hne : (∀ (st' : ScalarTy) (vs : List SVal),
                   Val.message m = Val.repeated vs → (ElemTy.message ms) = ElemTy.scalar st' → False) := by
                 intro st' vs h1 h2; simp at h1
-              rw [encodeField.eq_5 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_2]
+              rw [encodeField.eq_7 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_2]
           | scalar sv => rw [cf_rm_sc ms sv] at hc; exact absurd hc (by decide)
           | repeated vs => rw [cf_rm_rep ms vs] at hc; exact absurd hc (by decide)
 
 theorem assemble_msg {s : Schema} {sub : Msg} :
     assemble (.message s) sub = some (.message sub) := assemble.eq_1 sub s
 
+theorem assemble_oneofMsg {g : Nat} {s : Schema} {sub : Msg} :
+    assemble (.oneof g (.message s)) sub = some (.message sub) := assemble.eq_2 sub g s
+
 theorem assemble_repMsg {s : Schema} {sub : Msg} :
-    assemble (.repeated (.message s)) sub = some (.message sub) := assemble.eq_2 sub s
+    assemble (.repeated (.message s)) sub = some (.message sub) := assemble.eq_3 sub s
 
 theorem encodeMsgRaw_rest_le {s : Schema} {num : Nat} {v : Val} {rest : Msg} {ty : FieldTy}
     (hfind : findField s num = some ty) :
@@ -388,6 +490,7 @@ theorem decodeBodyRaw_sound : ∀ (s : Schema) (last : Nat) (b : ByteList) (m : 
                                               cases ty with
                                               | message s => simpa using ha.symm
                                               | repeated t => cases t <;> simp_all
+                                              | oneof g m => cases m <;> simp_all
                                               | scalar st => simp_all
                                               | optional st => simp_all
                                             have hm : (key / 8, v) :: rest = m := Option.some.inj h
@@ -413,7 +516,7 @@ theorem encodeMsgRaw_ne_nil {s : Schema} {m : Msg} (hm : m ≠ []) (hc : canonMs
   match m with
   | [] => exact absurd rfl hm
   | (n, v) :: rest =>
-      obtain ⟨_, _, hf⟩ := canonMsgRaw_facts hc
+      obtain ⟨_, _, hf, _⟩ := canonMsgRaw_facts hc
       obtain ⟨⟨ty, hfind, hcv⟩, _⟩ := fieldsOk_cons hf
       rw [encodeMsgRaw_cons, hfind]
       intro hnil
@@ -436,12 +539,13 @@ theorem sortedOk_tail {s : Schema} {n : Nat} {v : Val} {rest : Msg}
 
 theorem canonMsgRaw_tail {s : Schema} {n : Nat} {v : Val} {rest : Msg}
     (h : canonMsgRaw s ((n, v) :: rest) = true) : canonMsgRaw s rest = true := by
-  obtain ⟨hnums, hsorted, hfields⟩ := canonMsgRaw_facts h
+  obtain ⟨hnums, hsorted, hfields, honeof⟩ := canonMsgRaw_facts h
   obtain ⟨_, hfields'⟩ := fieldsOk_cons hfields
   have hnums' := (numsOk_cons (v := v) (rest := rest) hnums).2
   have hsorted' := sortedOk_tail hsorted
+  have honeof' := oneofOk_tail honeof
   simp only [canonMsgRaw, Bool.and_eq_true]
-  exact ⟨⟨hnums', hsorted'⟩, hfields'⟩
+  exact ⟨⟨⟨hnums', hsorted'⟩, hfields'⟩, honeof'⟩
 
 /-! ### Completeness of `parsePiece` -/
 
@@ -491,6 +595,30 @@ theorem parsePiece_complete {ty : FieldTy} {v : Val} (hc : canonField ty v = tru
             unfold canonField at hc
             exact hc
       | _ => unfold canonField at hc; exact absurd hc (by decide)
+  | oneof g m =>
+      cases m with
+      | scalar st =>
+          cases v with
+          | scalar sv =>
+              have hok : sv.ok st = true := by unfold canonField at hc; exact hc
+              refine ⟨.full (.scalar sv), ?_, ?_, ?_⟩
+              · rw [fullPayload]; exact parsePiece_complete_oneofScalar rest hok
+              · intro v' hv; cases hv; rfl
+              · intro sch chunk hpiece; cases hpiece
+          | _ => unfold canonField at hc; exact absurd hc (by decide)
+      | message s =>
+          cases v with
+          | message m =>
+              refine ⟨.body s (encodeMsgRaw s m), ?_, ?_, ?_⟩
+              · rw [fullPayload]; exact parsePiece_complete_oneofMsg rest
+              · intro v' hv; cases hv
+              · intro sch' chunk hpiece
+                simp only [Piece.body.injEq] at hpiece
+                obtain ⟨rfl, rfl⟩ := hpiece
+                refine ⟨m, rfl, rfl, ?_⟩
+                unfold canonField at hc
+                exact hc
+          | _ => unfold canonField at hc; exact absurd hc (by decide)
   | repeated t =>
       cases t with
       | scalar st =>
@@ -604,7 +732,7 @@ theorem decodeBodyRaw_complete :
         match m with
         | [] => rw [encodeMsgRaw.eq_1, decodeBodyRaw.eq_1]
         | (n, v) :: rest =>
-            obtain ⟨hnums, hsorted, hfields⟩ := canonMsgRaw_facts hc
+            obtain ⟨hnums, hsorted, hfields, _honeof⟩ := canonMsgRaw_facts hc
             have h1n : (decide (1 ≤ n)) = true := (numsOk_cons (v := v) (rest := rest) hnums).1
             obtain ⟨⟨ty, hfind, hcv⟩, _⟩ := fieldsOk_cons hfields
             have hc_rest : canonMsgRaw s rest = true := canonMsgRaw_tail hc
@@ -710,6 +838,55 @@ theorem decodeBodyRaw_complete :
                     simp only [hrecb, assemble]
                 | scalar sv => unfold canonField at hcv; exact absurd hcv (by decide)
                 | repeated vs => unfold canonField at hcv; exact absurd hcv (by decide)
+            | oneof g m =>
+                cases m with
+                | scalar st =>
+                    cases v with
+                    | scalar sv =>
+                        have hok : SVal.ok st sv = true := by
+                          unfold canonField at hcv
+                          exact hcv
+                        have hpiece : parsePiece (FieldTy.oneof g (.scalar st))
+                            ((n * 8 + (FieldTy.oneof g (.scalar st)).expectedWire.code) % 8)
+                            (fullPayload (.oneof g (.scalar st)) (.scalar sv) ++ encodeMsgRaw s rest)
+                            = some (Piece.full (Val.scalar sv), encodeMsgRaw s rest) := by
+                          rw [fullPayload, hkm]
+                          exact parsePiece_complete_oneofScalar (encodeMsgRaw s rest) hok
+                        rw [decodeBodyRaw_key s last (n * 8 + (FieldTy.oneof g (.scalar st)).expectedWire.code)
+                          (.oneof g (.scalar st))
+                          (Piece.full (Val.scalar sv), encodeMsgRaw s rest) k1 ks _ hk hfind' hlt' hcnd' hpiece]
+                        rw [hk8, hrec]
+                    | message m => unfold canonField at hcv; exact absurd hcv (by decide)
+                    | repeated vs => unfold canonField at hcv; exact absurd hcv (by decide)
+                | message ms =>
+                    cases v with
+                    | message m =>
+                        have hlen_sub : (encodeMsgRaw ms m).length ≤ f := by
+                          simp only [encodeMsgRaw_cons, hfind, encodeField_fullPayload hcv, fullPayload,
+                            List.length_append] at hlen
+                          have h1 := keyBytes_nonempty n WireType.len
+                          have h2 := varintEncode_nonempty (encodeMsgRaw ms m).length
+                          omega
+                        have hcanon : canonMsgRaw ms m = true := by
+                          unfold canonField at hcv
+                          exact hcv
+                        have hord : orderOk ms 0 m = true := canonMsgRaw_orderOk hcanon
+                        have hrecb : decodeBodyRaw ms 0 (encodeMsgRaw ms m) = some m :=
+                          ih ms 0 m hlen_sub hcanon hord
+                        have hpiece : parsePiece (FieldTy.oneof g (.message ms))
+                            ((n * 8 + (FieldTy.oneof g (.message ms)).expectedWire.code) % 8)
+                            (fullPayload (.oneof g (.message ms)) (.message m) ++ encodeMsgRaw s rest)
+                            = some (Piece.body ms (encodeMsgRaw ms m), encodeMsgRaw s rest) := by
+                          rw [fullPayload, hkm]
+                          exact parsePiece_complete_oneofMsg (encodeMsgRaw s rest)
+                        rw [decodeBodyRaw_key s last (n * 8 + (FieldTy.oneof g (.message ms)).expectedWire.code)
+                          (.oneof g (.message ms))
+                          (Piece.body ms (encodeMsgRaw ms m), encodeMsgRaw s rest)
+                          k1 ks _ hk hfind' hlt' hcnd' hpiece]
+                        rw [hk8, hrec]
+                        simp only [hrecb, assemble]
+                    | scalar sv => unfold canonField at hcv; exact absurd hcv (by decide)
+                    | repeated vs => unfold canonField at hcv; exact absurd hcv (by decide)
             | repeated t =>
                 cases t with
                 | scalar st =>

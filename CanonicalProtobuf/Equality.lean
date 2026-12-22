@@ -96,9 +96,15 @@ def FieldTy.beq : FieldTy → FieldTy → Bool
   | .message a, .message b => schemaBeq a b
   | .repeated a, .repeated b => ElemTy.beq a b
   | .optional a, .optional b => a == b
+  | .oneof g a, .oneof h b => g == h && MemberTy.beq a b
   | _, _ => false
 
 def ElemTy.beq : ElemTy → ElemTy → Bool
+  | .scalar a, .scalar b => a == b
+  | .message a, .message b => schemaBeq a b
+  | _, _ => false
+
+def MemberTy.beq : MemberTy → MemberTy → Bool
   | .scalar a, .scalar b => a == b
   | .message a, .message b => schemaBeq a b
   | _, _ => false
@@ -112,6 +118,7 @@ end
 
 instance : BEq FieldTy := ⟨FieldTy.beq⟩
 instance : BEq ElemTy := ⟨ElemTy.beq⟩
+instance : BEq MemberTy := ⟨MemberTy.beq⟩
 instance : BEq Schema := ⟨schemaBeq⟩
 
 mutual
@@ -126,6 +133,10 @@ theorem FieldTy.beq_eq : ∀ (a b : FieldTy), FieldTy.beq a b = true → a = b
     rw [ElemTy.beq_eq x y h]
   | .optional x, .optional y, h => by
     simp only [FieldTy.beq, beq_iff_eq] at h; rw [h]
+  | .oneof g x, .oneof h y, hh => by
+    simp only [FieldTy.beq, Bool.and_eq_true, beq_iff_eq] at hh
+    obtain ⟨rfl, hxy⟩ := hh
+    rw [MemberTy.beq_eq x y hxy]
   | .scalar _, .message _, h => by simp [FieldTy.beq] at h
   | .scalar _, .repeated _, h => by simp [FieldTy.beq] at h
   | .scalar _, .optional _, h => by simp [FieldTy.beq] at h
@@ -138,6 +149,14 @@ theorem FieldTy.beq_eq : ∀ (a b : FieldTy), FieldTy.beq a b = true → a = b
   | .optional _, .scalar _, h => by simp [FieldTy.beq] at h
   | .optional _, .message _, h => by simp [FieldTy.beq] at h
   | .optional _, .repeated _, h => by simp [FieldTy.beq] at h
+  | .optional _, .oneof _ _, h => by simp [FieldTy.beq] at h
+  | .scalar _, .oneof _ _, h => by simp [FieldTy.beq] at h
+  | .message _, .oneof _ _, h => by simp [FieldTy.beq] at h
+  | .repeated _, .oneof _ _, h => by simp [FieldTy.beq] at h
+  | .oneof _ _, .scalar _, h => by simp [FieldTy.beq] at h
+  | .oneof _ _, .message _, h => by simp [FieldTy.beq] at h
+  | .oneof _ _, .repeated _, h => by simp [FieldTy.beq] at h
+  | .oneof _ _, .optional _, h => by simp [FieldTy.beq] at h
 
 theorem ElemTy.beq_eq : ∀ (a b : ElemTy), ElemTy.beq a b = true → a = b
   | .scalar x, .scalar y, h => by
@@ -147,6 +166,15 @@ theorem ElemTy.beq_eq : ∀ (a b : ElemTy), ElemTy.beq a b = true → a = b
     rw [schemaBeq_eq xs ys h]
   | .scalar _, .message _, h => by simp [ElemTy.beq] at h
   | .message _, .scalar _, h => by simp [ElemTy.beq] at h
+
+theorem MemberTy.beq_eq : ∀ (a b : MemberTy), MemberTy.beq a b = true → a = b
+  | .scalar x, .scalar y, h => by
+    simp only [MemberTy.beq, beq_iff_eq] at h; rw [h]
+  | .message xs, .message ys, h => by
+    simp only [MemberTy.beq] at h
+    rw [schemaBeq_eq xs ys h]
+  | .scalar _, .message _, h => by simp [MemberTy.beq] at h
+  | .message _, .scalar _, h => by simp [MemberTy.beq] at h
 
 theorem schemaBeq_eq : ∀ (a b : Schema), schemaBeq a b = true → a = b
   | [], [], _ => rfl
@@ -164,13 +192,20 @@ theorem FieldTy.beq_self : ∀ (a : FieldTy), FieldTy.beq a a = true
   | .message xs => by simp only [FieldTy.beq]; exact schemaBeq_self xs
   | .repeated x => by simp only [FieldTy.beq]; exact ElemTy.beq_self x
   | .optional x => by simp [FieldTy.beq]
+  | .oneof g x => by
+      simp only [FieldTy.beq, beq_self_eq_true, Bool.true_and]
+      exact MemberTy.beq_self x
 
 theorem ElemTy.beq_self : ∀ (a : ElemTy), ElemTy.beq a a = true
   | .scalar x => by simp [ElemTy.beq]
   | .message xs => by simp only [ElemTy.beq]; exact schemaBeq_self xs
 
+theorem MemberTy.beq_self : ∀ (a : MemberTy), MemberTy.beq a a = true
+  | .scalar x => by simp [MemberTy.beq]
+  | .message xs => by simp only [MemberTy.beq]; exact schemaBeq_self xs
+
 theorem schemaBeq_self : ∀ (s : Schema), schemaBeq s s = true
-  | [] => rfl
+  | [] => by simp [schemaBeq]
   | (n, t) :: r => by
       simp [schemaBeq, FieldTy.beq_self, schemaBeq_self r]
 end
@@ -181,6 +216,9 @@ theorem FieldTy.beq_iff {a b : FieldTy} : FieldTy.beq a b = true ↔ a = b :=
 theorem ElemTy.beq_iff {a b : ElemTy} : ElemTy.beq a b = true ↔ a = b :=
   ⟨ElemTy.beq_eq a b, fun h => h ▸ ElemTy.beq_self a⟩
 
+theorem MemberTy.beq_iff {a b : MemberTy} : MemberTy.beq a b = true ↔ a = b :=
+  ⟨MemberTy.beq_eq a b, fun h => h ▸ MemberTy.beq_self a⟩
+
 theorem schemaBeq_iff {a b : Schema} : schemaBeq a b = true ↔ a = b :=
   ⟨schemaBeq_eq a b, fun h => h ▸ schemaBeq_self a⟩
 
@@ -188,6 +226,8 @@ instance (a b : FieldTy) : Decidable (a = b) :=
   decidable_of_iff (FieldTy.beq a b = true) FieldTy.beq_iff
 instance (a b : ElemTy) : Decidable (a = b) :=
   decidable_of_iff (ElemTy.beq a b = true) ElemTy.beq_iff
+instance (a b : MemberTy) : Decidable (a = b) :=
+  decidable_of_iff (MemberTy.beq a b = true) MemberTy.beq_iff
 instance (a b : Schema) : Decidable (a = b) :=
   decidable_of_iff (schemaBeq a b = true) schemaBeq_iff
 

@@ -306,6 +306,9 @@ def fullPayload : FieldTy → Val → ByteList
   | .optional st, .scalar sv => payloadOf st sv
   | .message s, .message m =>
       varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
+  | .oneof _ (.scalar st), .scalar sv => payloadOf st sv
+  | .oneof _ (.message s), .message m =>
+      varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
   | .repeated (.scalar st), .repeated vs =>
       varintEncode (packConcat st vs).length ++ packConcat st vs
   | .repeated (.scalar st), .scalar sv => payloadOf st sv
@@ -358,6 +361,23 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
       exfalso
       repeat' (split at h)
       all_goals simp_all
+  | oneof g m =>
+      cases m with
+      | scalar st =>
+          try dsimp only at h
+          cases hs : parseScalarPayload st b with
+          | none => rw [hs] at h; simp at h
+          | some q =>
+              obtain ⟨sv, r⟩ := q
+              rw [hs] at h
+              simp only [Option.map, Option.some.injEq, Prod.mk.injEq, Piece.full.injEq] at h
+              obtain ⟨rfl, rfl⟩ := h
+              exact ⟨by simpa [fullPayload] using parseScalarPayload_sound hs, fun num => by
+                rw [encodeField.eq_4, FieldTy.expectedWire, fullPayload]⟩
+      | message s =>
+          exfalso
+          repeat' (split at h)
+          all_goals simp_all
   | repeated t =>
       cases t with
       | scalar st =>
@@ -385,7 +405,7 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
                       have h2 := unpack_sound hpk hu
                       refine ⟨?_, fun num => ?_⟩
                       · rw [fullPayload, ← h2, h1]
-                      · rw [encodeField.eq_4, ite_eq_left hpk, FieldTy.expectedWire, fullPayload,
+                      · rw [encodeField.eq_6, ite_eq_left hpk, FieldTy.expectedWire, fullPayload,
                           List.append_assoc]
           · rw [ite_eq_right hpk] at h
             try dsimp only at h
@@ -400,7 +420,7 @@ theorem parsePiece_full_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {v : Val}
                 have hne : (∀ (st' : ScalarTy) (vs : List SVal), Val.scalar sv = Val.repeated vs →
                     (ElemTy.scalar st) = ElemTy.scalar st' → False) := by
                   intro st' vs h1 h2; simp at h1
-                rw [encodeField.eq_5 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_1]
+                rw [encodeField.eq_7 _ _ _ hne, FieldTy.expectedWire, fullPayload, elemPayload.eq_1]
       | message s =>
           dsimp only at h
           exfalso
@@ -438,6 +458,23 @@ theorem parsePiece_body_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sc
           obtain ⟨⟨rfl, rfl⟩, rfl⟩ := h
           refine ⟨parseLen_sound hl, fun num sub hchunk => ?_⟩
           rw [encodeField.eq_3, FieldTy.expectedWire, ← hchunk, List.append_assoc]
+  | oneof g m =>
+      cases m with
+      | scalar st =>
+          exfalso
+          repeat' (split at h)
+          all_goals simp_all
+      | message s =>
+          try dsimp only at h
+          cases hl : parseLen b with
+          | none => rw [hl] at h; simp at h
+          | some q =>
+              obtain ⟨chunk', r⟩ := q
+              rw [hl] at h
+              simp only [Option.some.injEq, Prod.mk.injEq, Piece.body.injEq] at h
+              obtain ⟨⟨rfl, rfl⟩, rfl⟩ := h
+              refine ⟨parseLen_sound hl, fun num sub hchunk => ?_⟩
+              rw [encodeField.eq_5, FieldTy.expectedWire, ← hchunk, List.append_assoc]
   | repeated t =>
       cases t with
       | scalar st =>
@@ -464,6 +501,6 @@ theorem parsePiece_body_sound {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sc
               have hne : (∀ (st' : ScalarTy) (vs : List SVal), Val.message sub = Val.repeated vs →
                   (ElemTy.message s) = ElemTy.scalar st' → False) := by
                 intro st' vs h1 h2; simp at h1
-              rw [encodeField.eq_5 _ _ _ hne, FieldTy.expectedWire, elemPayload.eq_2, ← hchunk]
+              rw [encodeField.eq_7 _ _ _ hne, FieldTy.expectedWire, elemPayload.eq_2, ← hchunk]
 
 end CanonicalProto

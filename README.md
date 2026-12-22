@@ -31,7 +31,7 @@ CanonicalProtobuf/
   SchemaMacro.lean   the `schema%` command: proto3 source -> structure + schema + `Proto`
   Proto.lean        the `Proto` class: `toBytes`/`ofBytes` on user message types
   ProtoMsg.lean     the `proto_msg` command: protobuf metadata for a Lean structure
-  Tests.lean       77 build-time checks (round trips, rejections, parsing, building)
+  Tests.lean       100 build-time checks (round trips, rejections, parsing, building)
 ```
 
 ## Why canonical, not merely deterministic
@@ -128,6 +128,8 @@ that the codec can represent.  It supports:
 * fields of scalar type, message type, or enum type (`enum` becomes the
   `int32`-range varint scalar `.enum`);
 * `repeated`, `optional` (scalars and enums), and plain labels;
+* `oneof` declarations (members are scalars, enums or messages; no nested
+  repetitions/oneofs);
 * `float`/`double` as aliases for their bit-pattern types `fixed32`/`fixed64`;
 * field options `[packed = true]` on packable repeated scalars, plus ignored
   `deprecated` and `json_name`.
@@ -136,9 +138,10 @@ Fields may appear in any order: the parser sorts them by field number (the
 order `Schema.wf` requires and the encoder emits), and rejects duplicate field
 numbers or names, out-of-range numbers, unknown types, recursive message types
 (unsupported because `Schema` is a finite tree), and malformed sources.
-Unsupported constructs fail with an error: imports, maps, `oneof`, groups,
-extensions, `required`, proto2 sources, and `[packed = false]` (canonical
-repeated scalars are always packed).
+Unsupported constructs fail with an error: imports, maps, groups, extensions,
+`required`, proto2 sources, and `[packed = false]` (canonical repeated scalars
+are always packed). `oneof` members cannot be `repeated`, `optional`, `map`,
+or nested oneofs, and an empty oneof is rejected.
 
 ## Messages from proto3 source: `schema%`
 
@@ -167,9 +170,15 @@ schema% "
 "
 ```
 
+A proto3 `oneof` becomes an `Option` field holding a generated inductive sum
+type (`Name.<oneof>_oneof`), with one constructor per member:
+`{ contact := some (.email "a") }`.  Absence is `none`; selecting a scalar
+default or an empty message member is encoded because the variant itself
+carries presence.
+
 Enums become the `int32`-range varint scalar `.enum` (their field type is
-`Int32`).  Recursive message types, `optional` message fields, maps, `oneof`,
-groups, imports, `required`, proto2 sources and `[packed = false]` are rejected
+`Int32`).  Recursive message types, `optional` message fields, maps, groups,
+imports, `required`, proto2 sources and `[packed = false]` are rejected
 at elaboration time, as are fields named `schema`/`instProto` (which would
 collide with the generated declarations).
 
@@ -226,6 +235,28 @@ declaration order need not match its field numbers.  Proof-carrying or
 dependent fields, type parameters, `extends`, and types that are neither host
 scalars nor `Option`/`List`/bare of a `Proto` type are rejected at elaboration
 time.
+
+A `oneof` field is attached to a sum-type field in `proto_msg`:
+
+```lean
+inductive Contact where
+  | email (v : String)
+  | phone (v : Int32)
+
+structure Person where
+  contact : Option Contact := none
+
+proto_msg Person where
+  contact = oneof {
+    email = 3
+    phone = 4 as sint32
+  }
+```
+
+If the structure field is `Option Contact`, absence is `none`; if it is a bare
+`Contact`, the oneof is required: encoding always writes one member and
+decoding bytes with no member present fails.  The sum type must be a
+non-parameterized inductive with one payload argument per constructor.
 
 `proto_msg` adds `Person.schema : CanonicalSchema` (the wire contract) and an
 instance of the `Proto` class (`schema`, `toStruct : α → Struct schema.fields`,
@@ -289,6 +320,7 @@ sharing its number, and a packed run as one `.repeated` entry.
 | field numbers strictly increasing (equal only for repeated fields) | `sortedOk` |
 | no default-valued plain scalars (`0`, `false`, `""`, empty bytes, enum 0) | `canonField` |
 | `optional` scalars always encoded, defaults included | `canonField` |
+| at most one member of each `oneof` group; scalar defaults encoded when selected | `oneofOk`, `canonField` |
 | packable repeated scalars: exactly one packed run, never empty | `canonRep` |
 | repeated strings/bytes/messages: one length-delimited occurrence per element | `canonRep`, `FieldTy.isMulti` |
 | nested messages canonical recursively; every field number known | `fieldsOk` |
@@ -315,7 +347,8 @@ Deliberately out of scope:
 * **Maps** — a canonical map needs a total order on keys, and that ordering
   interacts with default omission in ways worth their own proof. (The reference
   CER spec excludes them too.)
-* **`oneof` and groups** — not modelled.
+* **Groups** — not modelled.  `oneof` is modelled as a group of numbered
+  singular fields (with at most one present per message).
 * **`float`/`double`** — represented by their IEEE-754 bit patterns, spelled
   `fixed32`/`fixed64`. Deterministic proto3 does not canonicalise `NaN` payloads
   or `-0.0`, so preserving bits is the only choice that keeps a bijection.
@@ -434,7 +467,7 @@ that the branch already knows, and discharge one goal per field type with
 
 ## Tests
 
-`Tests.lean` runs 77 checks at compile time; a failing check fails the build.
+`Tests.lean` runs 100 checks at compile time; a failing check fails the build.
 It is part of the library target (`globs` in `lakefile.toml`) but is not
 imported by `CanonicalProtobuf`, so `import CanonicalProtobuf` neither exposes
 the fixtures nor runs `#eval`.

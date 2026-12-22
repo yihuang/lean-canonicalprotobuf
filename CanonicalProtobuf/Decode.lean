@@ -144,6 +144,12 @@ def parsePiece (ty : FieldTy) (wt : Nat) (b : ByteList) : Option (Piece × ByteL
         match parseLen b with
         | some (chunk, r') => some (.body s chunk, r')
         | none => none
+    | .oneof _ (.scalar st) =>
+        (parseScalarPayload st b).map (fun (v, r) => (.full (.scalar v), r))
+    | .oneof _ (.message s) =>
+        match parseLen b with
+        | some (chunk, r') => some (.body s chunk, r')
+        | none => none
     | .repeated t =>
         match t with
         | .scalar st =>
@@ -201,6 +207,24 @@ theorem parsePiece_len_lt {ty : FieldTy} {wt : Nat} {b : ByteList} {p : Piece} {
             obtain ⟨⟨_, rfl⟩, rfl⟩ := h
             exact (parseLen_len hq).2
       · simp at h
+  | oneof g m =>
+      cases m with
+      | scalar st =>
+          simp only [parsePiece] at h
+          split at h
+          · exact map_len_lt h
+          · simp at h
+      | message s =>
+          simp only [parsePiece] at h
+          split at h
+          · cases hq : parseLen b with
+            | none => simp [hq] at h
+            | some q =>
+                obtain ⟨chunk, r0⟩ := q
+                simp only [hq, Option.some.injEq, Prod.mk.injEq] at h
+                obtain ⟨⟨_, rfl⟩, rfl⟩ := h
+                exact (parseLen_len hq).2
+          · simp at h
   | repeated t =>
       cases t with
       | scalar st =>
@@ -254,6 +278,28 @@ theorem parsePiece_body_len {ty : FieldTy} {wt : Nat} {b : ByteList} {sch : Sche
             rw [hcc] at hlt
             exact hlt
       · simp at h
+  | oneof g m =>
+      cases m with
+      | message s =>
+          simp only [parsePiece] at h
+          split at h
+          · cases hq : parseLen b with
+            | none => simp [hq] at h
+            | some q =>
+                obtain ⟨c, r0⟩ := q
+                simp only [hq, Option.some.injEq, Prod.mk.injEq, Piece.body.injEq] at h
+                obtain ⟨⟨-, hcc⟩, -⟩ := h
+                have hlt := (parseLen_len hq).1
+                rw [hcc] at hlt
+                exact hlt
+          · simp at h
+      | scalar st =>
+          simp only [parsePiece] at h
+          split at h
+          · obtain ⟨⟨v, r0⟩, _, hpe⟩ := map_inv h
+            simp only [Prod.mk.injEq] at hpe
+            simp at hpe
+          · simp at h
   | repeated t =>
       cases t with
       | message s =>
@@ -313,6 +359,7 @@ theorem parsePiece_chunk_le {ty : FieldTy} {wt : Nat} {b : ByteList} {pr : Piece
 /-- Interpret a parsed length-delimited body as a field value. -/
 def assemble : FieldTy → Msg → Option Val
   | .message _, sub => some (.message sub)
+  | .oneof _ (.message _), sub => some (.message sub)
   | .repeated (.message _), sub => some (.message sub)
   | _, _ => none
 

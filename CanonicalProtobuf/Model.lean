@@ -16,7 +16,8 @@
   * two adjacent entries may share a number only for a repeated field (and
     then the elements are, by canonicity, all encoded the same way),
   * plain scalars are never encoded when they hold their default value,
-  * `optional` scalars are encoded whenever present, even if zero,
+  * `optional` scalars and selected `oneof` members are encoded whenever
+    present, even if zero; at most one entry of each `oneof` group may appear,
   * packable repeated scalars are encoded as one *packed* length-delimited run,
   * repeated strings, bytes and messages use one length-delimited occurrence
     per element,
@@ -132,17 +133,27 @@ deriving Repr
 abbrev Msg := List (Nat × Val)
 
 mutual
-/-- A field type.  A nested message type carries its own schema. -/
+/-- A field type.  A nested message type carries its own schema.  A `oneof`
+field is one member of a group: `group` identifies the group within its
+enclosing message schema (wire bytes do not depend on the group id), and the
+member is either a scalar or a message. -/
 inductive FieldTy where
   | scalar (st : ScalarTy)
   | message (s : List (Nat × FieldTy))
   | repeated (t : ElemTy)
   | optional (st : ScalarTy)
+  | oneof (group : Nat) (member : MemberTy)
 deriving Repr
 
 /-- Element type of a repeated field.  Only scalars and messages can be
 repeated, so an ill-formed repetition cannot be represented at all. -/
 inductive ElemTy where
+  | scalar (st : ScalarTy)
+  | message (s : List (Nat × FieldTy))
+deriving Repr
+
+/-- Element type of a oneof member.  A oneof member cannot be repeated. -/
+inductive MemberTy where
   | scalar (st : ScalarTy)
   | message (s : List (Nat × FieldTy))
 deriving Repr
@@ -162,6 +173,8 @@ def FieldTy.expectedWire : FieldTy → WireType
   | .optional st => st.wire
   | .message _ => .len
   | .repeated _ => .len
+  | .oneof _ (.scalar st) => st.wire
+  | .oneof _ (.message _) => .len
 
 /-- Repeated fields whose elements use one occurrence each (strings, bytes,
 messages) occupy several adjacent entries with the same field number.
@@ -173,6 +186,11 @@ def ElemTy.isMulti : ElemTy → Bool
 def FieldTy.isMulti : FieldTy → Bool
   | .repeated t => t.isMulti
   | _ => false
+
+/-- The oneof group a field belongs to, if any. -/
+def FieldTy.group? : FieldTy → Option Nat
+  | .oneof g _ => some g
+  | _ => none
 
 /-! ### Well-formedness -/
 
@@ -189,7 +207,11 @@ def FieldTy.wf : FieldTy → Bool
   | .optional _ => true
   | .message s => Schema.wf s
   | .repeated t => ElemTy.wf t
+  | .oneof _ m => MemberTy.wf m
 def ElemTy.wf : ElemTy → Bool
+  | .scalar _ => true
+  | .message s => Schema.wf s
+def MemberTy.wf : MemberTy → Bool
   | .scalar _ => true
   | .message s => Schema.wf s
 end
@@ -267,6 +289,8 @@ def canonField : FieldTy → Val → Bool
   | .scalar st, .scalar sv => sv.ok st && !sv.isDefault
   | .optional st, .scalar sv => sv.ok st
   | .message s, .message m => canonMsgRaw s m
+  | .oneof _ (.scalar st), .scalar sv => sv.ok st
+  | .oneof _ (.message s), .message m => canonMsgRaw s m
   | .repeated t, v => canonRep t v
   | _, _ => false
 /-- Canonical value of a repeated field: a nonempty packed run for packable
@@ -276,9 +300,22 @@ def canonRep : ElemTy → Val → Bool
   | .scalar st, .scalar sv => !st.packable && sv.ok st
   | .message s, .message m => canonMsgRaw s m
   | _, _ => false
+/-- At most one entry of each oneof group appears in a message.  `used` is the
+list of group ids already seen to the left of the current entry; this
+left-to-right formulation matches the order in which messages are built and
+decoded. -/
+def oneofOkFrom (s : Schema) : List Nat → Msg → Bool
+  | _, [] => true
+  | used, (n, _) :: rest =>
+      match findField s n with
+      | some (.oneof g _) => !used.contains g && oneofOkFrom s (g :: used) rest
+      | _ => oneofOkFrom s used rest
+
+/-- At most one entry of each oneof group appears in a message. -/
+def oneofOk (s : Schema) (m : Msg) : Bool := oneofOkFrom s [] m
 /-- A canonical message, for the raw schema representation. -/
 def canonMsgRaw (s : Schema) : Msg → Bool
-  | m => numsOk m && sortedOk s m && fieldsOk s m
+  | m => numsOk m && sortedOk s m && fieldsOk s m && oneofOk s m
 end
 
 /-- A canonical message of a canonical schema. -/

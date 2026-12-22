@@ -45,6 +45,9 @@ def encodeField (num : Nat) : (ty : FieldTy) → Val → ByteList
   | .optional st, .scalar sv => keyBytes num st.wire ++ payloadOf st sv
   | .message s, .message m =>
       keyBytes num .len ++ varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
+  | .oneof _ (.scalar st), .scalar sv => keyBytes num st.wire ++ payloadOf st sv
+  | .oneof _ (.message s), .message m =>
+      keyBytes num .len ++ varintEncode (encodeMsgRaw s m).length ++ encodeMsgRaw s m
   | .repeated (.scalar st), .repeated vs =>
       if st.packable then
         keyBytes num .len ++ varintEncode (packConcat st vs).length ++ packConcat st vs

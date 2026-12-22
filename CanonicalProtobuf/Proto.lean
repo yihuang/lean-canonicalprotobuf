@@ -42,6 +42,44 @@ def Proto.ofBytes {α : Type} [p : Proto α] (b : Bytes) : Option α :=
   | none => none
   | some m => p.ofMsg m.val
 
+/-! ### Oneof helpers -/
+
+/-- Non-dependent `Option` case split at `Type` (avoids universe-level plumbing
+in generated terms). -/
+def oneofOptionCases (α R : Type) (o : Option α) (noneBranch : R) (someBranch : α → R) : R :=
+  match o with
+  | none => noneBranch
+  | some x => someBranch x
+
+
+/-- Fold one member field decoder into a oneof group state.  Absent members
+preserve the state, the first present member selects its constructor, and a
+second present member or a malformed payload makes the whole decode fail. -/
+def oneofStep {V P : Type} (ctor : P → V) :
+    Option (Option V) → Option (Option P) → Option (Option V)
+  | some none, some none => some none
+  | some none, some (some x) => some (some (ctor x))
+  | some (some v), some none => some (some v)
+  | _, _ => none
+
+/-- Finish a required (bare sum-type) oneof: absence is rejected. -/
+def oneofFinishRequired {V : Type} : Option (Option V) → Option V
+  | some (some v) => some v
+  | _ => none
+
+/-- The slot of a oneof scalar member from an `Option` payload. -/
+def oneofScalarSlot {g : Nat} {st : ScalarTy} :
+    Option (Host st) → Slot (.oneof g (.scalar st)) :=
+  Slot.oneofScalarOption
+
+/-- The slot of a oneof message member from an `Option` payload. -/
+def oneofMessageSlot {g : Nat} {α : Type} (inst : Proto α) :
+    Option α → Slot (.oneof g (.message inst.schema.fields))
+  | none => .oneofMessage none
+  | some y =>
+      .oneofMessage (some (Struct.toCanonMsg inst.schema.fields inst.schema.wf
+        (inst.toStruct y)))
+
 /-! ### Field lookup -/
 
 /-- The first entry with the given field number. -/
