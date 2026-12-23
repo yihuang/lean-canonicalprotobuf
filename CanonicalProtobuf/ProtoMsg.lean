@@ -450,8 +450,10 @@ private def planOneof (specField : Name) (group : Nat)
   pure ⟨specField, group, optional, sumTy, indName, ctors, projFn, planned⟩
 
 private def mkOptionCasesOn (α resultTy scrut noneBranch someBranch : Expr) : TermElabM Expr := do
-  pure (mkAppN (Lean.mkConst ``oneofOptionCases)
-    #[α, resultTy, scrut, noneBranch, someBranch])
+  let optTy := mkApp (Lean.mkConst ``Option [0]) α
+  let motive ← withLocalDeclD `s optTy fun s => mkLambdaFVars #[s] resultTy
+  pure (mkAppN (Lean.mkConst ``Option.casesOn [Level.succ Level.zero, Level.zero])
+    #[α, motive, scrut, noneBranch, someBranch])
 
 private def mkSumExtract (plan : OneofPlan) (target : OneofMemberPlan) (scrut : Expr) :
     TermElabM Expr := do
@@ -623,7 +625,9 @@ def addProtoMsg (structName : Name) (specs : Array ProtoFieldSpec) :
             withLocalDeclD fn vty fun v => do
               let body ← chain rest ((fn, v) :: acc)
               let lam ← mkLambdaFVars #[v] body
-              pure (mkAppN (Lean.mkConst ``seqOpt) #[vty, Lean.mkConst structName, dec, lam])
+              let optStructTy := mkApp (Lean.mkConst ``Option [0]) (Lean.mkConst structName)
+              let noneBranch := mkApp (Lean.mkConst ``Option.none [0]) (Lean.mkConst structName)
+              mkOptionCasesOn vty optStructTy dec noneBranch lam
       let pending := declOrder.map fun fn =>
         match plans.toList.find? (fun p =>
             match p with

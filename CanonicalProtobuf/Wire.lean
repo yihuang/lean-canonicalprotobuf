@@ -86,12 +86,28 @@ def varintRead (shift acc : Nat) : ByteList → Option (Nat × ByteList)
       if x.toNat < 128 then some (acc + x.toNat * 2 ^ shift, xs)
       else varintRead (shift + 7) (acc + (x.toNat % 128) * 2 ^ shift) xs
 
+/-- Check that `b` starts with the canonical varint encoding of `n`, without
+building the encoded byte list or traversing the rest of `b`.  The `fuel`
+argument mirrors `varintEncodeAux` so the proof can be structural in `fuel`. -/
+def varintPrefixAux : Nat → Nat → ByteList → Bool
+  | 0, _, _ => false
+  | fuel + 1, n, b =>
+      match b with
+      | [] => false
+      | x :: xs =>
+          if n < 128 then x == UInt8.ofNat n
+          else
+            x == UInt8.ofNat (n % 128 + 128) &&
+              varintPrefixAux fuel (n / 128) xs
+
 /-- Read a varint and *reject anything that is not the minimal encoding*.
-The check `varintEncode v ++ rest = b` simultaneously rules out overlong
-encodings and values that do not fit the wire's ten-group budget. -/
+The prefix check compares only the bytes of the canonical encoding of the
+decoded value, rather than re-appending the untouched suffix and comparing the
+whole remaining input (which would make decoding quadratic). -/
 def varintDecode (b : ByteList) : Option (Nat × ByteList) :=
   match varintRead 0 0 b with
-  | some (v, rest) => if varintEncode v ++ rest = b then some (v, rest) else none
+  | some (v, rest) =>
+      if varintPrefixAux (v + 1) v b then some (v, rest) else none
   | none => none
 
 theorem varintRead_lt {shift acc : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
@@ -176,12 +192,70 @@ theorem varintRead_encodeAux : ∀ fuel n shift acc rest,
               (by omega) hlt]
             rw [varint_step_arith]
 
+/-- If `varintPrefixAux` accepts, the input is the canonical encoding of the
+value followed by some suffix. -/
+theorem varintPrefixAux_spec : ∀ fuel n b,
+    varintPrefixAux fuel n b = true →
+    ∃ rest, b = varintEncodeAux fuel n ++ rest := by
+  intro fuel
+  induction fuel with
+  | zero => intro n b h; simp [varintPrefixAux] at h
+  | succ fuel ih =>
+      intro n b h
+      cases b with
+      | nil => simp [varintPrefixAux] at h
+      | cons x xs =>
+          simp only [varintPrefixAux] at h
+          by_cases hn : n < 128
+          · simp only [hn, ↓reduceIte, beq_iff_eq] at h
+            refine ⟨xs, ?_⟩
+            simp [varintEncodeAux, hn, h]
+          · simp only [hn, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h
+            obtain ⟨hx, hrec⟩ := h
+            obtain ⟨rest, hrest⟩ := ih (n / 128) xs hrec
+            refine ⟨rest, ?_⟩
+            simp [varintEncodeAux, hn, hx, hrest]
+
+/-- The canonical encoding of `n` satisfies the prefix check. -/
+theorem varintPrefixAux_encode : ∀ fuel n rest,
+    0 < fuel → n < 128 ^ fuel →
+    varintPrefixAux fuel n (varintEncodeAux fuel n ++ rest) = true := by
+  intro fuel
+  induction fuel with
+  | zero => intro n rest h; omega
+  | succ fuel ih =>
+      intro n rest _ hn
+      cases fuel with
+      | zero =>
+          have hn' : n < 128 := by simpa using hn
+          simp [varintEncodeAux, varintPrefixAux, hn']
+      | succ fuel =>
+          rw [varintEncodeAux.eq_2]
+          by_cases hsmall : n < 128
+          · simp [varintPrefixAux, hsmall]
+          · rw [ite_eq_right hsmall]
+            have hbyte : (UInt8.ofNat (n % 128 + 128)).toNat = n % 128 + 128 := by
+              rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+            have hmod : (n % 128 + 128) % 128 = n % 128 := by omega
+            have hlt : n / 128 < 128 ^ (fuel + 1) := by
+              have h1 : 128 ^ (fuel + 2) = 128 * 128 ^ (fuel + 1) := by
+                rw [Nat.pow_succ']
+              rw [h1] at hn
+              exact Nat.div_lt_of_lt_mul hn
+            simp only [List.cons_append, varintPrefixAux, hsmall, ↓reduceIte,
+              Bool.and_eq_true, beq_iff_eq]
+            constructor
+            · -- `x == UInt8.ofNat ...`
+              simp
+            · exact ih (n / 128) rest (by omega) hlt
+
 /-- Roundtrip: the decoder recovers the value and the untouched suffix. -/
 theorem varintDecode_encode (n : Nat) (rest : ByteList) :
     varintDecode (varintEncode n ++ rest) = some (n, rest) := by
   unfold varintDecode varintEncode
   rw [varintRead_encodeAux (n + 1) n 0 0 rest (by omega) (varintEncode_fuel n)]
-  simp
+  have hp := varintPrefixAux_encode (n + 1) n rest (by omega) (varintEncode_fuel n)
+  simp [hp]
 
 /-- Soundness of the varint decoder: the bytes consumed are exactly the
 canonical encoding of the value. -/
@@ -194,11 +268,18 @@ theorem varintDecode_sound {b : ByteList} {v : Nat} {rest : ByteList}
       obtain ⟨v', r'⟩ := p
       rw [hread] at h
       dsimp only at h
-      by_cases hc : varintEncode v' ++ r' = b
+      by_cases hc : varintPrefixAux (v' + 1) v' b = true
       · rw [ite_eq_left hc] at h
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        exact hc
+        obtain ⟨rest', hb⟩ := varintPrefixAux_spec (v' + 1) v' b hc
+        have hread2 := varintRead_encodeAux (v' + 1) v' 0 0 rest'
+          (by omega) (varintEncode_fuel v')
+        rw [← hb] at hread2
+        rw [hread] at hread2
+        simp only [Option.some.injEq, Prod.mk.injEq] at hread2
+        obtain ⟨_, rfl⟩ := hread2
+        simpa [varintEncode] using hb.symm
       · rw [ite_eq_right hc] at h
         simp at h
 
@@ -211,7 +292,7 @@ theorem varintDecode_lt {b : ByteList} {v : Nat} {rest : ByteList}
       obtain ⟨v', r'⟩ := p
       rw [hread] at h
       dsimp only at h
-      by_cases hc : varintEncode v' ++ r' = b
+      by_cases hc : varintPrefixAux (v' + 1) v' b = true
       · rw [ite_eq_left hc] at h
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨_, rfl, rfl⟩ := h
@@ -331,22 +412,29 @@ theorem leRead_length_le {k : Nat} {b : ByteList} {v : Nat} {rest : ByteList}
 
 /-! ### Length-delimited splitting -/
 
-/-- Split off a prefix of length `n`, failing if the input is too short. -/
+/-- Split off a prefix of length `n`, failing if the input is too short.  This
+uses `List.splitAt`, which walks only the prefix (unlike checking `n ≤ b.length`
+first, which walks the whole remaining buffer on every field). -/
 def split (n : Nat) (b : ByteList) : Option (ByteList × ByteList) :=
-  if n ≤ b.length then some (b.take n, b.drop n) else none
+  let p := b.splitAt n
+  if p.1.length = n then some p else none
 
 theorem split_of_length (l₁ l₂ : ByteList) : split l₁.length (l₁ ++ l₂) = some (l₁, l₂) := by
-  unfold split
-  rw [ite_eq_left (by simp)]
-  rw [List.take_left, List.drop_left]
+  simp [split]
 
 theorem split_sound {n : Nat} {b : ByteList} {pre post : ByteList}
     (h : split n b = some (pre, post)) : pre ++ post = b ∧ pre.length = n := by
   unfold split at h
-  split at h
-  · simp only [Option.some.injEq, Prod.mk.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact ⟨List.take_append_drop n b, by rw [List.length_take]; omega⟩
-  · simp at h
+  simp only [List.splitAt_eq] at h
+  by_cases hp : (b.take n).length = n
+  · rw [ite_eq_left hp] at h
+    have hpair : (b.take n, b.drop n) = (pre, post) := Option.some.inj h
+    simp only [Prod.mk.injEq] at hpair
+    obtain ⟨hpre, hpost⟩ := hpair
+    subst hpre
+    subst hpost
+    exact ⟨List.take_append_drop n b, hp⟩
+  · rw [ite_eq_right hp] at h
+    simp at h
 
 end CanonicalProto

@@ -20,9 +20,10 @@ namespace CanonicalProto
 /-- The canonical encoder, as a function on canonical messages. -/
 def encode (s : CanonicalSchema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.val
 
-/-- The strict decoder. -/
+/-- The strict decoder.  Validation happens once here (`canonMsg` also checks
+the decoded raw message, so calling `decodeBodyCanon` here would validate twice). -/
 def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
-  match decodeBodyCanon s b with
+  match decodeBodyRaw s.fields 0 b.toByteList with
   | none => none
   | some m =>
       if hc : canonMsg s m = true then some ⟨m, hc⟩ else none
@@ -33,7 +34,7 @@ def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
 theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
     (h : decode s b = some m) : encode s m = b := by
   unfold decode at h
-  cases hd : decodeBodyCanon s b with
+  cases hd : decodeBodyRaw s.fields 0 b.toByteList with
   | none => rw [hd] at h; simp at h
   | some m' =>
       rw [hd] at h
@@ -43,7 +44,7 @@ theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
         simp only [Option.some.injEq] at h
         subst h
         show (encodeMsgRaw s.fields m').toBytes = b
-        rw [decodeBodyCanonRaw_sound hd, toByteList_toBytes]
+        rw [decodeBodyRaw_sound s.fields 0 b.toByteList m' hd, toByteList_toBytes]
       · rw [dite_eq_right hc] at h; simp at h
 
 /-- The decoder is injective on canonical byte strings. -/
@@ -65,10 +66,12 @@ theorem decodeBodyCanon_encodeMsg {s : CanonicalSchema} {m : Msg} (hc : canonMsg
 /-- The decoder inverts the encoder on canonical messages. -/
 theorem decode_encode {s : CanonicalSchema} (m : CanonicalMsg s) :
     decode s (encode s m) = some m := by
-  unfold decode encode
-  have hmc : canonMsg s m.val = true := m.canon
-  rw [decodeBodyCanon_encodeMsg hmc]
-  simp [hmc]
+  rcases m with ⟨val, hc⟩
+  unfold decode encode encodeMsg
+  rw [toBytes_toByteList]
+  have hcm : canonMsg s val = true := hc
+  rw [decodeBodyRaw_complete s.fields 0 val hc (canonMsgRaw_orderOk hc)]
+  simp [canonMsg, hc]
 
 /-! ### The bijection -/
 
