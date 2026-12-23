@@ -401,6 +401,12 @@ decreasing_by
     | (have hp := parsePiece_snd_lt hpiece; omega)
     | (have hp := parsePiece_chunk_le hpiece hpc; omega)
 
+/-- Raw decoding of a public `ByteArray` (no canonicity re-check).  This is
+the entry point that the `@[csimp]` ByteArray decoder replaces; callers that
+need strictness still run `canonMsgRaw` once on the result. -/
+def decodeBodySlice (s : Schema) (b : Bytes) : Option Msg :=
+  decodeBodyRaw s 0 b.toByteList
+
 /-- Strict decoding over a raw schema: parse, then reject non-canonical values. -/
 def decodeBodyCanonRaw (s : Schema) (b : ByteList) : Option Msg :=
   match decodeBodyRaw s 0 b with
@@ -410,6 +416,8 @@ def decodeBodyCanonRaw (s : Schema) (b : ByteList) : Option Msg :=
 /-- Strict decoding at a message boundary against a canonical schema.  Takes
 the public `ByteArray` byte string. -/
 def decodeBodyCanon (s : CanonicalSchema) (b : Bytes) : Option Msg :=
-  decodeBodyCanonRaw s.fields b.toByteList
+  match decodeBodySlice s.fields b with
+  | none => none
+  | some m => if canonMsgRaw s.fields m then some m else none
 
 end CanonicalProto

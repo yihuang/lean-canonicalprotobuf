@@ -13,7 +13,7 @@
     injective — a bijection between canonical messages and the byte strings
     that the decoder accepts.
 -/
-import CanonicalProtobuf.DecoderProofs
+import CanonicalProtobuf.Fast
 
 namespace CanonicalProto
 
@@ -23,7 +23,7 @@ def encode (s : CanonicalSchema) (m : CanonicalMsg s) : Bytes := encodeMsg s m.v
 /-- The strict decoder.  Validation happens once here (`canonMsg` also checks
 the decoded raw message, so calling `decodeBodyCanon` here would validate twice). -/
 def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
-  match decodeBodyRaw s.fields 0 b.toByteList with
+  match decodeBodySlice s.fields b with
   | none => none
   | some m =>
       if hc : canonMsg s m = true then some ⟨m, hc⟩ else none
@@ -34,7 +34,7 @@ def decode (s : CanonicalSchema) (b : Bytes) : Option (CanonicalMsg s) :=
 theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
     (h : decode s b = some m) : encode s m = b := by
   unfold decode at h
-  cases hd : decodeBodyRaw s.fields 0 b.toByteList with
+  cases hd : decodeBodySlice s.fields b with
   | none => rw [hd] at h; simp at h
   | some m' =>
       rw [hd] at h
@@ -44,7 +44,9 @@ theorem decode_sound {s : CanonicalSchema} {b : Bytes} {m : CanonicalMsg s}
         simp only [Option.some.injEq] at h
         subst h
         show (encodeMsgRaw s.fields m').toBytes = b
-        rw [decodeBodyRaw_sound s.fields 0 b.toByteList m' hd, toByteList_toBytes]
+        have hraw : decodeBodyRaw s.fields 0 b.toByteList = some m' := by
+          unfold decodeBodySlice at hd; exact hd
+        rw [decodeBodyRaw_sound s.fields 0 b.toByteList m' hraw, toByteList_toBytes]
       · rw [dite_eq_right hc] at h; simp at h
 
 /-- The decoder is injective on canonical byte strings. -/
@@ -58,7 +60,7 @@ theorem decode_injective {s : CanonicalSchema} {b1 b2 : Bytes} {m : CanonicalMsg
 message. -/
 theorem decodeBodyCanon_encodeMsg {s : CanonicalSchema} {m : Msg} (hc : canonMsg s m = true) :
     decodeBodyCanon s (encodeMsg s m) = some m := by
-  unfold decodeBodyCanon decodeBodyCanonRaw encodeMsg
+  unfold decodeBodyCanon decodeBodySlice encodeMsg
   unfold canonMsg at hc
   rw [toBytes_toByteList, decodeBodyRaw_complete s.fields 0 m hc (canonMsgRaw_orderOk hc)]
   simp [hc]
@@ -67,7 +69,7 @@ theorem decodeBodyCanon_encodeMsg {s : CanonicalSchema} {m : Msg} (hc : canonMsg
 theorem decode_encode {s : CanonicalSchema} (m : CanonicalMsg s) :
     decode s (encode s m) = some m := by
   rcases m with ⟨val, hc⟩
-  unfold decode encode encodeMsg
+  unfold decode encode encodeMsg decodeBodySlice
   rw [toBytes_toByteList]
   have hcm : canonMsg s val = true := hc
   rw [decodeBodyRaw_complete s.fields 0 val hc (canonMsgRaw_orderOk hc)]

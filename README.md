@@ -12,7 +12,7 @@ theorem bijection (s : CanonicalSchema) :
 ```
 
 Status: **every theorem is proved, no `sorry`**, no dependencies beyond Lean core
-(≈4.3k lines). The only axioms are `propext`, `Quot.sound` and `Classical.choice`.
+(≈8.7k lines). The only axioms are `propext`, `Quot.sound` and `Classical.choice`.
 
 ```
 CanonicalProtobuf/
@@ -26,6 +26,8 @@ CanonicalProtobuf/
   PayloadProofs.lean  payload codecs: soundness and completeness lemmas
   DecoderProofs.lean  decoder soundness and completeness
   Bijection.lean   `encode`/`decode` on canonical messages; the bijection
+  Fast.lean        `@[csimp]` ByteArray-backed encoder/decoder, proved equal
+                   to the list-based model; compiled code uses this path
   Build.lean       correct-by-construction message builder (`Struct`, `Slot`, `build`)
   SchemaSource.lean  proto3 schema source parser (`parseSchema`, `parseMessage`)
   SchemaMacro.lean   the `schema%` command: proto3 source -> structure + schema + `Proto`

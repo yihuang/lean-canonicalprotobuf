@@ -5,6 +5,7 @@ import CanonicalProtobuf.Encode
 import CanonicalProtobuf.Decode
 import CanonicalProtobuf.PayloadProofs
 import CanonicalProtobuf.DecoderProofs
+import CanonicalProtobuf.Fast
 import CanonicalProtobuf.Bijection
 import CanonicalProtobuf.Build
 import CanonicalProtobuf.SchemaSource
