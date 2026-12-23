@@ -23,9 +23,16 @@ jobs:
           lake --version
           lake build
 
+      - name: Build and run native linearity check
+        run: |
+          lake build linear_check
+          ./.lake/build/bin/linear_check
+
   build-linear:
     name: Build and tests (LEAN_ABORT_ON_NONLINEAR=1)
     runs-on: ubuntu-latest
+    env:
+      LEAN_ABORT_ON_NONLINEAR: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -34,9 +41,12 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Build and run tests with nonlinearity checks
-        env:
-          LEAN_ABORT_ON_NONLINEAR: "1"
+      - name: Build and run build-time tests with nonlinearity checks
         run: |
           lake --version
           lake build
+
+      - name: Build and run native linearity check with nonlinearity checks
+        run: |
+          lake build linear_check
+          ./.lake/build/bin/linear_check

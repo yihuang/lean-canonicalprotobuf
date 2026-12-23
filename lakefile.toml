@@ -4,3 +4,7 @@ defaultTargets = ["CanonicalProtobuf"]
 [[lean_lib]]
 name = "CanonicalProtobuf"
 globs = ["CanonicalProtobuf", "CanonicalProtobuf.+"]
+
+[[lean_exe]]
+name = "linear_check"
+root = "LinearCheck"
